@@ -44,13 +44,16 @@ application as `stuf-cli` and writes its client ID to
 
 ### Running it locally
 
-Start the stack with `make spa-dev`. It provisions Zitadel, then starts the
-API with the OIDC settings taken from `generated.env`: in particular
-`OIDC_VALID_AUDIENCES`, set to the project's and applications' generated IDs,
-which the token's `aud` carries. A plain `docker compose up` does not: its
-API defaults to `OIDC_VALID_AUDIENCES=stuf-api,stuf-spa` (application names,
-not IDs), and without `OIDC_ISSUER_HOST` Zitadel answers its request for the
-discovery document with a 404, so it refuses every token. To run the API some other way, export what the `spa-dev` target does.
+Start the stack with `make spa-dev`, or with `docker compose --profile zitadel
+up` for the same stack without hot reloading. Either way Zitadel is provisioned
+first, and the API takes its OIDC settings from `.zitadel-bootstrap/generated.env`
+when it starts: in particular `OIDC_VALID_AUDIENCES`, set to the project's and
+applications' generated IDs, which the token's `aud` carries, and
+`OIDC_ISSUER_HOST`, without which Zitadel answers the API's request for the
+discovery document with a 404. Nothing needs exporting by hand. To run the API
+some other way, set those two from `generated.env` yourself; the API's own
+defaults (`OIDC_VALID_AUDIENCES=stuf-api,stuf-spa`, application names rather
+than IDs, and no `OIDC_ISSUER_HOST`) refuse every token from the local Zitadel.
 
 The user approves at the address in the device authorization response,
 `http://localhost:8080/device`: sign in as one of the fixture's users (such as

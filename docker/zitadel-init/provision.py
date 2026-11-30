@@ -393,7 +393,6 @@ def main():
             # The api's and spa's settings for this Zitadel, read by their
             # containers at start, so nothing need be exported in the shell.
             "OIDC_VALID_AUDIENCES": f"{spa_client_id},{api_app_client_id},{project_id}",
-            "OIDC_SPA_CLIENT_ID": spa_client_id,
             "OIDC_CLIENT_ID": spa_client_id,
             "OIDC_ISSUER_URL": issuer_url,
             "OIDC_AUTHORITY": issuer_url,
