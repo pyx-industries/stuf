@@ -1,7 +1,7 @@
 # ============================================================================
 # Base stage - shared dependencies and source
 # ============================================================================
-FROM python:3.12-slim AS base
+FROM docker.io/library/python:3.12-slim AS base
 
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONDONTWRITEBYTECODE=1

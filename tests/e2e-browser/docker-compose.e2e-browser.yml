@@ -23,7 +23,7 @@ services:
   # which matches EXTERNALDOMAIN and avoids "public domain not trusted" errors
   # from the login UI making server-side calls to Zitadel.
   zitadel-postgres-e2e:
-    image: postgres:17
+    image: docker.io/library/postgres:17
     profiles:
       - zitadel
     environment:
@@ -39,7 +39,7 @@ services:
       retries: 5
 
   zitadel-bootstrap-init-e2e:
-    image: busybox:1.37
+    image: docker.io/library/busybox:1.37
     profiles:
       - zitadel
     command: ["chmod", "777", "/bootstrap"]
@@ -107,7 +107,7 @@ services:
   # login UI's server-side API calls carry Host: zitadel-e2e, matching
   # EXTERNALDOMAIN and avoiding "public domain not trusted" errors.
   zitadel-e2e:
-    image: nginx:1.31.10-alpine
+    image: docker.io/library/nginx:1.31.10-alpine
     profiles:
       - zitadel
     volumes:
@@ -172,7 +172,7 @@ services:
 
   # ── RustFS - S3-compatible object storage (shared by both IDP profiles) ──
   rustfs-e2e:
-    image: rustfs/rustfs:1.0.6
+    image: docker.io/rustfs/rustfs:1.0.6
     environment:
       - RUSTFS_ACCESS_KEY=rustfsadmin
       - RUSTFS_SECRET_KEY=rustfsadmin
