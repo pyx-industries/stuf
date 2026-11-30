@@ -1,5 +1,5 @@
 # Development stage
-FROM node:20-alpine AS development
+FROM docker.io/library/node:20-alpine AS development
 
 WORKDIR /app
 
@@ -28,7 +28,7 @@ RUN chmod +x /app/docker-entrypoint.sh
 ENTRYPOINT ["/app/docker-entrypoint.sh", "dev"]
 
 # Build stage (intermediate — not published)
-FROM node:20-alpine AS build
+FROM docker.io/library/node:20-alpine AS build
 
 WORKDIR /app
 
