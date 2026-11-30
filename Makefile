@@ -47,6 +47,7 @@ help:
 	@echo "Testing:"
 	@echo "  test              Run fast tests (unit + integration)"
 	@echo "  test-e2e          Run end-to-end tests against Zitadel (API + browser)"
+	@echo "  test-compose      Start the stack with compose alone and check it signs in"
 	@echo "  test-all          Run all tests (fast + E2E)"
 	@echo "  test-cov          Run tests with coverage report"
 	@echo ""
@@ -120,7 +121,7 @@ clean:
 	@echo "Clean complete."
 
 # Test targets
-.PHONY: test test-e2e test-e2e-dev test-all test-cov
+.PHONY: test test-e2e test-e2e-dev test-compose test-all test-cov
 
 # Run fast tests (unit + integration) - default
 test: $(VENV_DIR)/dev-requirements.stamp
@@ -167,6 +168,24 @@ test-e2e:
 
 test-e2e-dev:
 	SPA_BUILD_TARGET=development SPA_CONTAINER_PORT=3000 $(MAKE) test-e2e
+
+# Start the stack with `docker compose --profile zitadel up` alone, exporting
+# nothing, and check that the api and spa took zitadel-init's generated OIDC
+# settings (tests/compose/check-generated-oidc.sh). Shows the logs if it fails,
+# and stops the stack either way. Needs Docker Compose: podman-compose doesn't
+# start services whose dependency (zitadel-init) has already exited.
+COMPOSE_SERVICES_TO_LOG = zitadel-init zitadel-login api spa
+test-compose:
+	@echo "Starting the stack with compose alone..."
+	@status=0; \
+	{ docker compose --profile zitadel up -d --build && \
+	  tests/compose/check-generated-oidc.sh; } || status=$$?; \
+	if [ $$status -ne 0 ]; then \
+		docker compose --profile zitadel ps -a; \
+		docker compose --profile zitadel logs --no-color $(COMPOSE_SERVICES_TO_LOG); \
+	fi; \
+	$(MAKE) spa-stop; \
+	exit $$status
 
 # Run all tests (fast + e2e)
 test-all:
