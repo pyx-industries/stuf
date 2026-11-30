@@ -1,6 +1,6 @@
 services:
   rustfs:
-    image: rustfs/rustfs:1.0.6
+    image: docker.io/rustfs/rustfs:1.0.6
     environment:
       - RUSTFS_ACCESS_KEY=${S3_ACCESS_KEY_ID:-rustfsadmin}
       - RUSTFS_SECRET_KEY=${S3_SECRET_ACCESS_KEY:-rustfsadmin}
@@ -52,7 +52,7 @@ services:
       - api
 
   zitadel-postgres:
-    image: postgres:17
+    image: docker.io/library/postgres:17
     profiles:
       - zitadel
     environment:
@@ -74,7 +74,7 @@ services:
   # those are internal image implementation details. World-writable is
   # acceptable for a dev-only volume that holds no production credentials.
   zitadel-bootstrap-init:
-    image: busybox:1.37
+    image: docker.io/library/busybox:1.37
     profiles:
       - zitadel
     command: ["chmod", "777", "/bootstrap"]
