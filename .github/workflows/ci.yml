@@ -173,3 +173,5 @@ jobs:
           echo "- ghcr.io/${{ github.repository }}-api:$(git rev-parse --short HEAD)"
           echo "- ghcr.io/${{ github.repository }}-spa:latest"
           echo "- ghcr.io/${{ github.repository }}-spa:$(git rev-parse --short HEAD)"
+          echo "- ghcr.io/${{ github.repository }}-zitadel-init:latest"
+          echo "- ghcr.io/${{ github.repository }}-zitadel-init:$(git rev-parse --short HEAD)"
