@@ -149,10 +149,10 @@ STUF can be run locally using Docker Compose for development and testing purpose
 Use `make spa-dev` to start the full development environment (Zitadel + API + SPA with hot reloading).
 `docker compose --profile zitadel up` starts the same stack without hot reloading. Either way, the
 API and SPA take Zitadel's generated IDs from `.zitadel-bootstrap/generated.env` when they start, so
-spa-stop` deletes it, for running against another IdP. The API and SPA images carry the wrapper that reads it,
-so after pulling this change, rebuild once with `docker compose build api spa` (and again after editing
-`docker/with-generated-env.sh`).
-spa-stop` deletes it, for running against another IdP.
+nothing needs exporting by hand. While that file exists it wins over the shell and `.env`; `make
+spa-stop` deletes it, for running against another IdP. The API and SPA images carry the wrapper that
+reads it, so after pulling this change, rebuild once with `docker compose build api spa` (and again
+after editing `docker/with-generated-env.sh`).
 
 ### Environment Components
 
