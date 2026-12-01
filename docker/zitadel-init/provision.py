@@ -654,7 +654,8 @@ def main(transport=None):
                 if not created:
                     print("    no working secret in generated.env: generating a new one")
                 secret_resp = api(client, "put", f"/management/v1/users/{mu_id}/secret", json={})
-                machine_client_id = secret_resp.get("clientId", mu_def["username"])
+                # A machine user's client ID is its username.
+                machine_client_id = mu_def["username"]
                 machine_client_secret = secret_resp.get("clientSecret", "")
                 print(f"    client_id={machine_client_id}")
 
