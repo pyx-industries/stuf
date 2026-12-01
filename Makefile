@@ -279,6 +279,7 @@ publish-containers: build-containers
 		echo "Pushing latest tags for main branch..."; \
 		docker push $(API_IMAGE):latest; \
 		docker push $(SPA_IMAGE):latest; \
+		docker push $(ZITADEL_INIT_IMAGE):latest; \
 	fi
 	@echo "Pushing commit-specific tags..."
 	@docker push $(API_IMAGE):$(GIT_COMMIT)
