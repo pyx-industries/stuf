@@ -22,6 +22,11 @@ class FakeZitadel:
     What a re-run touches behaves as Zitadel v4 was seen to: creating what
     exists answers 409, an update or trigger that changes nothing answers
     400, metadata is replaced per key, and searches filter as asked.
+
+    `unavailable` holds tests of a request (functions of it): the first
+    request each matches is answered 503, as a proxy might, and
+    `stale_action_state` a state for the Actions search to report in place
+    of the real one, as Zitadel's lagging search projection might.
     """
 
     def __init__(self, external_domain="localhost", issuer=None):
@@ -51,6 +56,8 @@ class FakeZitadel:
         self.members = []
         self.secrets = []  # (user ID, secret), as generated
         self.pats = []  # (user ID, token), as minted
+        self.unavailable = []
+        self.stale_action_state = None
         self.routes = [
             ("GET", r"/\.well-known/openid-configuration", self.discovery),
             ("POST", r"/oauth/v2/token", self.token),
@@ -93,6 +100,10 @@ class FakeZitadel:
         host = request.headers.get("host", "").rsplit(":", 1)[0]
         if host != self.external_domain:
             return httpx.Response(404, json={"message": "Instance not found"})
+        for matches in self.unavailable:
+            if matches(request):
+                self.unavailable.remove(matches)
+                return httpx.Response(503, text="Service Unavailable")
         for method, pattern, handler in self.routes:
             match = re.fullmatch(pattern, request.url.path)
             if method == request.method and match:
@@ -125,7 +136,15 @@ class FakeZitadel:
             user = next(
                 (u for u in self.users if u["userName"] == body.get("client_id")), None
             )
-            latest = [s for u, s in self.secrets if user and u == user["id"]][-1:]
+            if not user:
+                return httpx.Response(
+                    400,
+                    json={
+                        "error": "invalid_client",
+                        "error_description": "client not found",
+                    },
+                )
+            latest = [s for u, s in self.secrets if u == user["id"]][-1:]
             if latest != [body.get("client_secret")]:
                 return httpx.Response(
                     400,
@@ -199,8 +218,15 @@ class FakeZitadel:
                     "clientId": a["clientId"],
                     **{
                         k: a[k]
-                        for k in ("devMode", "redirectUris", "postLogoutRedirectUris")
-                        if a.get(k)
+                        for k in (
+                            "devMode",
+                            "appType",
+                            "redirectUris",
+                            "postLogoutRedirectUris",
+                            "grantTypes",
+                        )
+                        # and an enum's zero value
+                        if a.get(k) and a[k] != "OIDC_APP_TYPE_WEB"
                     },
                 },
             }
@@ -217,7 +243,10 @@ class FakeZitadel:
         return {"id": action["id"]}
 
     def search_actions(self, body):
-        return result(self.actions, body, {"actionNameQuery": ("name", "name")})
+        actions = [
+            {**a, "state": self.stale_action_state or a["state"]} for a in self.actions
+        ]
+        return result(actions, body, {"actionNameQuery": ("name", "name")})
 
     def update_action(self, body, action_id):
         action = next(a for a in self.actions if a["id"] == action_id)
@@ -229,7 +258,7 @@ class FakeZitadel:
     def reactivate_action(self, body, action_id):
         action = next(a for a in self.actions if a["id"] == action_id)
         if action["state"] == "ACTION_STATE_ACTIVE":
-            return no_changes("Action is not inactive")
+            return no_changes("Action is not inactive (COMMAND-J53zh)")
         action["state"] = "ACTION_STATE_ACTIVE"
         return {}
 

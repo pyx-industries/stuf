@@ -338,6 +338,20 @@ def test_rerun_reactivates_a_deactivated_action(zitadel, run, dev_fixture):
     assert zitadel.actions[0]["state"] == "ACTION_STATE_ACTIVE"
 
 
+def test_rerun_soon_after_a_reactivation_takes_it_as_done(
+    zitadel, run, dev_fixture, capsys
+):
+    run(zitadel, dev_fixture)
+    zitadel.actions[0]["state"] = "ACTION_STATE_INACTIVE"
+    zitadel.stale_action_state = "ACTION_STATE_INACTIVE"  # the search lags
+    run(zitadel, dev_fixture)
+
+    run(zitadel, dev_fixture)
+
+    assert zitadel.actions[0]["state"] == "ACTION_STATE_ACTIVE"
+    assert "active already" in capsys.readouterr().out
+
+
 def test_rerun_leaves_a_user_deactivated_by_hand(zitadel, run, dev_fixture, capsys):
     run(zitadel, dev_fixture)
     zitadel.user_named("testuser")["state"] = "USER_STATE_INACTIVE"
@@ -372,6 +386,67 @@ def test_an_apps_changed_settings_are_warned_of_not_changed(
     assert zitadel.app_named("stuf-spa")["devMode"] is True
 
 
+def test_an_apps_reordered_redirect_uris_are_not_warned_of(
+    zitadel, run, dev_fixture, capsys
+):
+    dev_fixture["apps"]["spa"]["redirectUris"] = ["http://a.test", "http://b.test"]
+    run(zitadel, dev_fixture)
+    dev_fixture["apps"]["spa"]["redirectUris"].reverse()
+
+    run(zitadel, dev_fixture)
+
+    assert "WARNING" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "app, key, value",
+    [
+        ("stuf-cli", "appType", "OIDC_APP_TYPE_WEB"),  # left out by Zitadel
+        ("stuf-cli", "grantTypes", ["OIDC_GRANT_TYPE_AUTHORIZATION_CODE"]),
+        ("stuf-spa", "appType", "OIDC_APP_TYPE_NATIVE"),
+    ],
+)
+def test_an_apps_changed_type_or_grants_are_warned_of_not_changed(
+    zitadel, run, dev_fixture, capsys, app, key, value
+):
+    run(zitadel, dev_fixture)
+    capsys.readouterr()
+    zitadel.app_named(app)[key] = value
+
+    run(zitadel, dev_fixture)
+
+    out = capsys.readouterr().out
+    assert f"WARNING: its {key} isn't the fixture's" in out
+    assert out.count("WARNING") == 1
+    assert zitadel.app_named(app)[key] == value
+
+
+def secret_check(request):
+    return b"client_credentials" in request.content
+
+
+def pat_check(request):
+    return request.url.path == "/auth/v1/users/me"
+
+
+@pytest.mark.parametrize("check", [secret_check, pat_check])
+def test_a_failed_check_of_a_kept_credential_stops_and_replaces_nothing(
+    zitadel, run, dev_fixture, tmp_path, check
+):
+    first = run(zitadel, dev_fixture)
+    token = (tmp_path / "bootstrap" / "login-token").read_text()
+    secrets, pats = list(zitadel.secrets), list(zitadel.pats)
+    zitadel.unavailable.append(check)
+
+    with pytest.raises(RuntimeError, match="answered 503"):
+        run(zitadel, dev_fixture)
+
+    assert (zitadel.secrets, zitadel.pats) == (secrets, pats)
+    assert run(zitadel, dev_fixture) == first
+    assert (tmp_path / "bootstrap" / "login-token").read_text() == token
+    assert (zitadel.secrets, zitadel.pats) == (secrets, pats)
+
+
 # ── The fixture's checks ──────────────────────────────────────────────────────
 
 
@@ -393,6 +468,18 @@ def test_incomplete_fixture_fails_before_any_call(zitadel, run, dev_fixture, pat
     del item[key]
 
     with pytest.raises(RuntimeError, match=f"needs {key}"):
+        run(zitadel, dev_fixture)
+
+    assert zitadel.requests == []
+
+
+@pytest.mark.parametrize("part", ["human_users", "machine_users"])
+def test_a_users_role_the_project_lacks_fails_before_any_call(
+    zitadel, run, dev_fixture, part
+):
+    dev_fixture[part][0]["roles"] = ["admin", "admn"]
+
+    with pytest.raises(RuntimeError, match=r"\['admn'\] not in project.roles"):
         run(zitadel, dev_fixture)
 
     assert zitadel.requests == []

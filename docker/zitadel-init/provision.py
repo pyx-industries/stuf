@@ -118,6 +118,16 @@ def check_fixture(fixture):
         require(user, keys, f"human_users[{i}]")
     for i, user in enumerate(fixture["machine_users"]):
         require(user, ["username", "name"], f"machine_users[{i}]")
+    # Zitadel refuses a grant of a role the project lacks, after the users
+    # before it are made.
+    keys = {role["key"] for role in project["roles"]}
+    for part in ("human_users", "machine_users"):
+        for i, user in enumerate(fixture[part]):
+            unknown = [r for r in user.get("roles") or [] if r not in keys]
+            if unknown:
+                raise RuntimeError(
+                    f"The fixture's {part}[{i}] has roles {unknown} not in project.roles"
+                )
     return apps
 
 
@@ -270,9 +280,19 @@ def ensure_app(client, project_id, kind, body):
                 f"The project's app '{body['name']}' isn't an {kind} app, as the fixture's is"
             )
         print(f"Found {kind} app '{body['name']}'")
-        # An app found keeps its settings. Zitadel leaves out false and empty values.
-        for key in ("devMode", "redirectUris", "postLogoutRedirectUris"):
-            if key in body and config.get(key, type(body[key])()) != body[key]:
+        # An app found keeps its settings. Zitadel leaves out false and empty
+        # values, and an enum's first (zero) value.
+        defaults = {"appType": "OIDC_APP_TYPE_WEB"}
+        for key in ("devMode", "appType", "redirectUris", "postLogoutRedirectUris",
+                    "grantTypes"):
+            if key not in body:
+                continue
+            have = config.get(key, defaults.get(key, type(body[key])()))
+            if isinstance(have, list):  # in any order
+                have, want = sorted(have), sorted(body[key])
+            else:
+                want = body[key]
+            if have != want:
                 print(f"  WARNING: its {key} isn't the fixture's, and a re-run doesn't change it")
         return config["clientId"]
     print(f"Creating {kind} app '{body['name']}' ...")
@@ -297,8 +317,37 @@ def grant_roles(client, user_id, project_id, roles):
         print(f"    roles now {roles}")
 
 
+def refused(resp, statuses):
+    """Whether Zitadel refused a credential, as against failing to answer.
+
+    Anything else, a 5xx from Zitadel or its proxy say, stops the run before
+    a working credential is replaced.
+    """
+    if resp.is_success:
+        return False
+    if resp.status_code in statuses:
+        return True
+    raise RuntimeError(
+        f"{resp.request.method} {resp.request.url.path} answered {resp.status_code} "
+        f"while checking a kept credential: {resp.text[:200]}"
+    )
+
+
+def oauth_error(resp):
+    try:
+        body = resp.json()
+    except ValueError:
+        return None
+    return body.get("error") if isinstance(body, dict) else None
+
+
 def secret_works(client, client_id, secret):
-    """Whether Zitadel takes this client secret: one from another instance it won't."""
+    """Whether Zitadel takes this client secret: one from another instance it won't.
+
+    Zitadel v4 refuses a wrong secret with 400 invalid_request
+    (Errors.User.Machine.Secret.Invalid), and an unknown client with 400
+    invalid_client; an OAuth error at 401 is taken as refusal too.
+    """
     request = client.build_request("POST", "/oauth/v2/token", data={
         "grant_type": "client_credentials",
         "scope": "openid",
@@ -306,13 +355,15 @@ def secret_works(client, client_id, secret):
         "client_secret": secret,
     }, headers={"Content-Type": "application/x-www-form-urlencoded"})
     del request.headers["Authorization"]  # the secret is the only credential
-    return client.send(request).is_success
+    resp = client.send(request)
+    # Without an OAuth error, the 400 or 401 isn't the token endpoint's own.
+    return not refused(resp, (400, 401) if oauth_error(resp) else ())
 
 
 def token_works(client, token):
-    """Whether Zitadel takes this PAT."""
-    return client.get("/auth/v1/users/me",
-                      headers={"Authorization": f"Bearer {token}"}).is_success
+    """Whether Zitadel takes this PAT: it refuses one it doesn't with 401."""
+    return not refused(client.get("/auth/v1/users/me",
+                                  headers={"Authorization": f"Bearer {token}"}), (401,))
 
 
 def read_generated_env():
@@ -469,7 +520,17 @@ def main(transport=None):
         if action.get("state") == "ACTION_STATE_INACTIVE":
             # Without it, tokens lose collections, preferred_username and idtyp.
             print("  it was deactivated: reactivating it")
-            api(client, "post", f"/management/v1/actions/{action['id']}/_reactivate", json={})
+            resp = client.post(f"/management/v1/actions/{action['id']}/_reactivate", json={})
+            # Zitadel refuses an active one (Errors.Action.NotInactive, 400),
+            # which the search, lagging behind, can show as still inactive.
+            if resp.status_code == 400 and (
+                "COMMAND-J53zh" in resp.text or "not inactive" in resp.text.lower()
+            ):
+                print("  it's active already (the search hadn't caught up)")
+            elif not resp.is_success:
+                print(f"  ERROR: POST {resp.request.url.path} → {resp.status_code}")
+                print(f"  {resp.text[:500]}")
+                resp.raise_for_status()
         action_id = action["id"]
         print(f"  action_id={action_id}")
 
