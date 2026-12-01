@@ -229,6 +229,88 @@ def test_existing_users_password_is_not_read(zitadel, run, monkeypatch):
     run(zitadel, fixture)
 
 
+# ── Re-running against a provisioned Zitadel ──────────────────────────────────
+
+
+def created(zitadel):
+    """How many of each thing the faked Zitadel holds."""
+    return {
+        name: len(getattr(zitadel, name))
+        for name in ("projects", "roles", "apps", "actions", "triggers", "users")
+        + ("grants", "metadata", "members", "deactivated")
+    }
+
+
+def test_second_run_creates_nothing_and_writes_the_same(
+    zitadel, run, dev_fixture, tmp_path
+):
+    first = run(zitadel, dev_fixture)
+    token = (tmp_path / "bootstrap" / "login-token").read_text()
+    before = created(zitadel)
+    secrets, pats = list(zitadel.secrets), list(zitadel.pats)
+
+    second = run(zitadel, dev_fixture)
+
+    assert second == first
+    assert (tmp_path / "bootstrap" / "login-token").read_text() == token
+    assert created(zitadel) == before
+    assert (zitadel.secrets, zitadel.pats) == (secrets, pats)
+
+
+def test_run_after_losing_the_bootstrap_dir_recovers_it(
+    zitadel, run, dev_fixture, tmp_path, capsys
+):
+    bootstrap = tmp_path / "bootstrap"
+    first = run(zitadel, dev_fixture)
+    token = (bootstrap / "login-token").read_text()
+    before = created(zitadel)
+    for f in bootstrap.iterdir():
+        f.unlink()
+    bootstrap.rmdir()
+
+    second = run(zitadel, dev_fixture)
+
+    secret = "ZITADEL_BACKUP_SERVICE_CLIENT_SECRET"
+    assert second[secret] != first[secret]
+    assert second[secret] == zitadel.secrets[-1][1]
+    assert {**second, secret: None} == {**first, secret: None}
+    assert (bootstrap / "login-token").read_text() == zitadel.pats[-1][1] != token
+    assert created(zitadel) == before
+    out = capsys.readouterr().out
+    assert "secret not in generated.env: generating a new one" in out
+    assert "login-token missing: minting a new PAT" in out
+
+
+def test_rerun_brings_roles_and_collections_in_line_with_the_fixture(
+    zitadel, run, dev_fixture
+):
+    run(zitadel, dev_fixture)
+    testuser = next(
+        u for u in dev_fixture["human_users"] if u.get("username") == "testuser"
+    )
+    testuser["roles"] = ["admin", "trust-architect"]
+    testuser["collections"] = {"shared": ["read"]}
+
+    run(zitadel, dev_fixture)
+
+    assert zitadel.roles_of("testuser") == [["admin", "trust-architect"]]
+    assert zitadel.collections("testuser") == {"shared": ["read"]}
+
+
+def test_rerun_updates_the_actions_script_and_keeps_its_trigger(
+    zitadel, run, dev_fixture
+):
+    run(zitadel, dev_fixture)
+    action = zitadel.actions[0]
+    action["script"] = "an older image's script"
+
+    run(zitadel, dev_fixture)
+
+    assert len(zitadel.actions) == 1
+    assert action["script"] == provision.COLLECTIONS_ACTION_SCRIPT
+    assert zitadel.triggers == {("2", "5"): [action["id"]]}
+
+
 # ── The fake itself ───────────────────────────────────────────────────────────
 
 
@@ -263,4 +345,16 @@ def test_fake_finds_a_created_human_by_email(zitadel):
         {"queries": [{"emailQuery": {"emailAddress": "u@example.com"}}]}
     )
 
-    assert found == {"result": [{"id": user_id}]}
+    assert [u["id"] for u in found["result"]] == [user_id]
+
+
+def test_fake_refuses_what_exists_and_keeps_one_value_per_key(zitadel):
+    assert zitadel.create_project({"name": "stuf"})["id"]
+    assert zitadel.create_project({"name": "stuf"}).status_code == 409
+    assert zitadel.create_machine({"userName": "admin"}).status_code == 409
+
+    user_id = zitadel.users[0]["id"]
+    zitadel.set_metadata({"value": "b25l"}, user_id, "collections")
+    zitadel.set_metadata({"value": "dHdv"}, user_id, "collections")
+
+    assert zitadel.metadata == {(user_id, "collections"): "dHdv"}

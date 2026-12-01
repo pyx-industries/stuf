@@ -12,6 +12,12 @@ it as the Host header, since Zitadel answers only requests for that domain.
 Writes /bootstrap/login-token (PAT for zitadel-login) and
 /bootstrap/generated.env: the generated client IDs, and the OIDC_* settings
 the api and spa services take from them (docker/with-generated-env.sh).
+
+Safe to re-run against a Zitadel it has already provisioned: it looks each
+thing up before creating it, and brings users' roles and collections into
+line with the fixture. What Zitadel can't give back (a machine user's secret,
+the login PAT) is kept from the bootstrap directory, or made anew when the
+directory has lost it.
 """
 
 import base64
@@ -201,6 +207,61 @@ def set_collections_metadata(client, user_id, collections):
         json={"value": encoded})
 
 
+# ── Lookups, so that a re-run creates nothing that's already there ────────────
+
+def text_equals(field, value):
+    return {field: value, "method": "TEXT_QUERY_METHOD_EQUALS"}
+
+
+def find(client, path, *queries):
+    """The first result of a Zitadel search, or None."""
+    results = api(client, "post", path, json={"queries": list(queries)}).get("result", [])
+    return results[0] if results else None
+
+
+def find_user(client, user_name):
+    return find(client, "/management/v1/users/_search",
+                {"userNameQuery": text_equals("userName", user_name)})
+
+
+def ensure_app(client, project_id, kind, body):
+    """The client ID of the project's app named body["name"], creating it if missing."""
+    found = find(client, f"/management/v1/projects/{project_id}/apps/_search",
+                 {"nameQuery": text_equals("name", body["name"])})
+    if found:
+        print(f"Found {kind} app '{body['name']}'")
+        return (found.get("oidcConfig") or found.get("apiConfig"))["clientId"]
+    print(f"Creating {kind} app '{body['name']}' ...")
+    return api(client, "post", f"/management/v1/projects/{project_id}/apps/{kind}",
+               json=body)["clientId"]
+
+
+def grant_roles(client, user_id, project_id, roles):
+    """Give the user exactly these roles on the project."""
+    grant = find(client, "/management/v1/users/grants/_search",
+                 {"userIdQuery": {"userId": user_id}},
+                 {"projectIdQuery": {"projectId": project_id}})
+    if not grant:
+        api(client, "post", f"/management/v1/users/{user_id}/grants", json={
+            "projectId": project_id,
+            "roleKeys": roles,
+        })
+    elif sorted(grant.get("roleKeys", [])) != sorted(roles):
+        # Zitadel refuses an update that changes nothing, hence the check.
+        api(client, "put", f"/management/v1/users/{user_id}/grants/{grant['id']}",
+            json={"roleKeys": roles})
+        print(f"    roles now {roles}")
+
+
+def read_generated_env():
+    """What an earlier run wrote to generated.env, if it's still there."""
+    try:
+        with open(os.path.join(BOOTSTRAP_DIR, "generated.env")) as f:
+            return dict(line.rstrip("\n").split("=", 1) for line in f if "=" in line)
+    except FileNotFoundError:
+        return {}
+
+
 def main(transport=None):
     """Provision the fixture. `transport` replaces the network, for tests."""
     print(f"Loading fixture from {FIXTURE_PATH} ...")
@@ -233,20 +294,32 @@ def main(transport=None):
 
         # ── Project ───────────────────────────────────────────────────────────
         proj_cfg = fixture["project"]
-        print(f"Creating project '{proj_cfg['name']}' ...")
-        project = api(client, "post", "/management/v1/projects", json={
-            "name": proj_cfg["name"],
-            "projectRoleAssertion": True,
-            "projectRoleCheck": False,
-            "hasProjectCheck": False,
-            "privateLabelingSetting": "PRIVATE_LABELING_SETTING_UNSPECIFIED",
-        })
+        project = find(client, "/management/v1/projects/_search",
+                       {"nameQuery": text_equals("name", proj_cfg["name"])})
+        if project:
+            print(f"Found project '{proj_cfg['name']}'")
+        else:
+            print(f"Creating project '{proj_cfg['name']}' ...")
+            project = api(client, "post", "/management/v1/projects", json={
+                "name": proj_cfg["name"],
+                "projectRoleAssertion": True,
+                "projectRoleCheck": False,
+                "hasProjectCheck": False,
+                "privateLabelingSetting": "PRIVATE_LABELING_SETTING_UNSPECIFIED",
+            })
         project_id = project["id"]
         print(f"  project_id={project_id}")
 
         # ── Project roles ─────────────────────────────────────────────────────
         print("Creating project roles ...")
+        existing_roles = {
+            r["key"] for r in api(
+                client, "post", f"/management/v1/projects/{project_id}/roles/_search", json={}
+            ).get("result", [])
+        }
         for role in proj_cfg["roles"]:
+            if role["key"] in existing_roles:
+                continue
             api(client, "post", f"/management/v1/projects/{project_id}/roles", json={
                 "roleKey": role["key"],
                 "displayName": role["displayName"],
@@ -259,8 +332,7 @@ def main(transport=None):
         spa_client_id = cli_client_id = None
         if "spa" in apps:
             spa_cfg = apps["spa"]
-            print(f"Creating OIDC app '{spa_cfg['name']}' ...")
-            spa_app = api(client, "post", f"/management/v1/projects/{project_id}/apps/oidc", json={
+            spa_client_id = ensure_app(client, project_id, "oidc", {
                 "name": spa_cfg["name"],
                 "redirectUris": spa_cfg["redirectUris"],
                 "responseTypes": ["OIDC_RESPONSE_TYPE_CODE"],
@@ -283,17 +355,14 @@ def main(transport=None):
                 "additionalOrigins": [],
                 "skipNativeAppSuccessPage": False,
             })
-            spa_client_id = spa_app["clientId"]
             print(f"  client_id={spa_client_id}")
 
         # ── API application (audience target) ─────────────────────────────────
         api_cfg = apps["api"]
-        print(f"Creating API app '{api_cfg['name']}' ...")
-        api_app = api(client, "post", f"/management/v1/projects/{project_id}/apps/api", json={
+        api_app_client_id = ensure_app(client, project_id, "api", {
             "name": api_cfg["name"],
             "authMethodType": "API_AUTH_METHOD_TYPE_PRIVATE_KEY_JWT",
         })
-        api_app_client_id = api_app["clientId"]
         print(f"  client_id={api_app_client_id}")
 
         # ── OIDC application: cli (device authorization grant) ────────────────
@@ -304,8 +373,7 @@ def main(transport=None):
         # grant gets unauthorized_client.
         if "cli" in apps:
             cli_cfg = apps["cli"]
-            print(f"Creating OIDC app '{cli_cfg['name']}' ...")
-            cli_app = api(client, "post", f"/management/v1/projects/{project_id}/apps/oidc", json={
+            cli_client_id = ensure_app(client, project_id, "oidc", {
                 "name": cli_cfg["name"],
                 "redirectUris": [],
                 "grantTypes": [
@@ -321,44 +389,60 @@ def main(transport=None):
                 "idTokenUserinfoAssertion": True,
                 "clockSkew": "0s",
             })
-            cli_client_id = cli_app["clientId"]
             print(f"  client_id={cli_client_id}")
 
         # ── Action: inject collections, preferred_username, idtyp ─────────────
-        print("Creating 'preAccessTokenCreation' action ...")
-        action = api(client, "post", "/management/v1/actions", json={
+        action_body = {
             "name": "preAccessTokenCreation",
             "script": COLLECTIONS_ACTION_SCRIPT,
             "timeout": "10s",
             "allowedToFail": True,
-        })
+        }
+        action = find(client, "/management/v1/actions/_search",
+                      {"actionNameQuery": text_equals("name", action_body["name"])})
+        if not action:
+            print("Creating 'preAccessTokenCreation' action ...")
+            action = api(client, "post", "/management/v1/actions", json=action_body)
+        elif action.get("script") != COLLECTIONS_ACTION_SCRIPT:
+            # The script is this file's, so a newer image brings a newer one.
+            print("Updating 'preAccessTokenCreation' action's script ...")
+            api(client, "put", f"/management/v1/actions/{action['id']}", json=action_body)
+        else:
+            print("Found 'preAccessTokenCreation' action")
         action_id = action["id"]
         print(f"  action_id={action_id}")
 
-        # Flow type 2 = CUSTOMISE_TOKEN, trigger type 5 = PRE_ACCESS_TOKEN_CREATION
-        api(client, "post", "/management/v1/flows/2/trigger/5", json={"actionIds": [action_id]})
+        # Flow type 2 = CUSTOMISE_TOKEN, trigger type 5 = PRE_ACCESS_TOKEN_CREATION.
+        # Setting a trigger replaces its actions, and Zitadel refuses a setting
+        # that changes nothing, so add ours only if it isn't there.
+        flow = api(client, "get", "/management/v1/flows/2").get("flow", {})
+        triggered = [
+            a["id"]
+            for t in flow.get("triggerActions", []) if t["triggerType"]["id"] == "5"
+            for a in t.get("actions", [])
+        ]
+        if action_id not in triggered:
+            api(client, "post", "/management/v1/flows/2/trigger/5",
+                json={"actionIds": triggered + [action_id]})
         print("  trigger set (CUSTOMISE_TOKEN / PRE_ACCESS_TOKEN_CREATION)")
 
         # ── Human users ───────────────────────────────────────────────────────
+        # A user found is left as it is but for its roles, collections and
+        # deactivation: its password may since have been changed by its owner.
         print("Processing human users ...")
         for user_def in fixture["human_users"]:
             if user_def.get("existing"):
                 # Created by ZITADEL_FIRSTINSTANCE_*; look up by email, then
                 # apply roles and collections metadata only.
                 email = user_def["email"]
-                search = api(client, "post", "/management/v1/users/_search", json={
-                    "query": {"limit": 5, "asc": True},
-                    "queries": [{"emailQuery": {
-                        "emailAddress": email,
-                        "method": "TEXT_QUERY_METHOD_EQUALS",
-                    }}],
-                })
-                results = search.get("result", [])
-                if not results:
+                user = find(client, "/management/v1/users/_search",
+                            {"emailQuery": text_equals("emailAddress", email)})
+                if not user:
                     print(f"  WARNING: existing user {email!r} not found; skipping")
                     continue
-                user_id = results[0]["id"]
-                print(f"  (existing) {email} → {user_id}")
+                print(f"  (existing) {email} → {user['id']}")
+            elif user := find_user(client, user_def["username"]):
+                print(f"  (found) {user_def['username']} → {user['id']}")
             else:
                 # The v2 API creates users in USER_STATE_ACTIVE. The Management
                 # v1 API always creates users in USER_STATE_INITIAL, which
@@ -382,77 +466,113 @@ def main(transport=None):
                         "changeRequired": False,
                     },
                 })
-                user_id = u["userId"]
-                print(f"  {user_def['username']} → {user_id}")
+                user = {"id": u["userId"], "state": "USER_STATE_ACTIVE"}
+                print(f"  {user_def['username']} → {user['id']}")
+            user_id = user["id"]
 
             if user_def.get("roles"):
-                api(client, "post", f"/management/v1/users/{user_id}/grants", json={
-                    "projectId": project_id,
-                    "roleKeys": user_def["roles"],
-                })
+                grant_roles(client, user_id, project_id, user_def["roles"])
 
             if user_def.get("collections"):
+                # Zitadel replaces a key's value, so this is safe to repeat.
                 set_collections_metadata(client, user_id, user_def["collections"])
 
-            if user_def.get("disabled"):
+            if user_def.get("disabled") and user.get("state") != "USER_STATE_INACTIVE":
                 api(client, "post", f"/management/v1/users/{user_id}/_deactivate", json={})
                 print(f"    (deactivated)")
 
         # ── Machine users ─────────────────────────────────────────────────────
+        # generated.env carries the last one's secret. Zitadel can't give a
+        # secret back, so for a user that already exists it's kept from
+        # generated.env, or made anew if generated.env has lost it.
         print("Creating machine users ...")
+        previous = read_generated_env()
         machine_client_id = None
         machine_client_secret = None
         for mu_def in fixture["machine_users"]:
-            mu = api(client, "post", "/management/v1/users/machine", json={
-                "userName": mu_def["username"],
-                "name": mu_def["name"],
-                "description": mu_def.get("description", ""),
-                "accessTokenType": "ACCESS_TOKEN_TYPE_JWT",
-            })
-            mu_id = mu["userId"]
-            print(f"  {mu_def['username']} → {mu_id}")
+            written = mu_def is fixture["machine_users"][-1]
+            mu = find_user(client, mu_def["username"])
+            created = not mu
+            if created:
+                mu = api(client, "post", "/management/v1/users/machine", json={
+                    "userName": mu_def["username"],
+                    "name": mu_def["name"],
+                    "description": mu_def.get("description", ""),
+                    "accessTokenType": "ACCESS_TOKEN_TYPE_JWT",
+                })
+                mu_id = mu["userId"]
+                print(f"  {mu_def['username']} → {mu_id}")
+            else:
+                mu_id = mu["id"]
+                print(f"  (found) {mu_def['username']} → {mu_id}")
 
             if mu_def.get("roles"):
-                api(client, "post", f"/management/v1/users/{mu_id}/grants", json={
-                    "projectId": project_id,
-                    "roleKeys": mu_def["roles"],
-                })
+                grant_roles(client, mu_id, project_id, mu_def["roles"])
 
             if mu_def.get("collections"):
                 set_collections_metadata(client, mu_id, mu_def["collections"])
 
-            secret_resp = api(client, "put", f"/management/v1/users/{mu_id}/secret", json={})
-            machine_client_id = secret_resp.get("clientId", mu_def["username"])
-            machine_client_secret = secret_resp.get("clientSecret", "")
+            if (
+                written and not created
+                and previous.get("ZITADEL_BACKUP_SERVICE_CLIENT_ID") == mu_def["username"]
+                and previous.get("ZITADEL_BACKUP_SERVICE_CLIENT_SECRET")
+            ):
+                machine_client_id = mu_def["username"]
+                machine_client_secret = previous["ZITADEL_BACKUP_SERVICE_CLIENT_SECRET"]
+                print("    secret kept from generated.env")
+            elif created or written:
+                if not created:
+                    print("    secret not in generated.env: generating a new one")
+                secret_resp = api(client, "put", f"/management/v1/users/{mu_id}/secret", json={})
+                machine_client_id = secret_resp.get("clientId", mu_def["username"])
+                machine_client_secret = secret_resp.get("clientSecret", "")
             print(f"    client_id={machine_client_id}")
 
         # ── Login-client machine user (infrastructure, not in fixture) ────────
-        print("Creating machine user 'login-client' for zitadel-login ...")
-        login_user = api(client, "post", "/management/v1/users/machine", json={
-            "userName": "login-client",
-            "name": "Login Client",
-            "description": "Service user for the Zitadel login UI",
-            "accessTokenType": "ACCESS_TOKEN_TYPE_JWT",
-        })
-        login_user_id = login_user["userId"]
+        login_user = find_user(client, "login-client")
+        login_created = not login_user
+        if login_created:
+            print("Creating machine user 'login-client' for zitadel-login ...")
+            login_user_id = api(client, "post", "/management/v1/users/machine", json={
+                "userName": "login-client",
+                "name": "Login Client",
+                "description": "Service user for the Zitadel login UI",
+                "accessTokenType": "ACCESS_TOKEN_TYPE_JWT",
+            })["userId"]
+        else:
+            print("Found machine user 'login-client' for zitadel-login")
+            login_user_id = login_user["id"]
         print(f"  user_id={login_user_id}")
 
-        api(client, "post", "/admin/v1/members", json={
-            "userId": login_user_id,
-            "roles": ["IAM_LOGIN_CLIENT"],
-        })
+        if not find(client, "/admin/v1/members/_search",
+                    {"userIdQuery": {"userId": login_user_id}}):
+            api(client, "post", "/admin/v1/members", json={
+                "userId": login_user_id,
+                "roles": ["IAM_LOGIN_CLIENT"],
+            })
         print("  Granted IAM_LOGIN_CLIENT")
 
-        pat_resp = api(client, "post", f"/management/v1/users/{login_user_id}/pats", json={
-            "expirationDate": "2099-01-01T00:00:00Z",
-        })
-        login_token = pat_resp["token"]
-        print("  PAT generated")
+        # Zitadel can't give a PAT back either: keep the one written before,
+        # unless the user is new or the file has gone.
+        token_file = os.path.join(BOOTSTRAP_DIR, "login-token")
+        login_token = None
+        if not login_created and os.path.exists(token_file):
+            with open(token_file) as f:
+                login_token = f.read().strip() or None
+        if login_token:
+            print("  PAT kept from login-token")
+        else:
+            if not login_created:
+                print("  login-token missing: minting a new PAT")
+            pat_resp = api(client, "post", f"/management/v1/users/{login_user_id}/pats", json={
+                "expirationDate": "2099-01-01T00:00:00Z",
+            })
+            login_token = pat_resp["token"]
+            print("  PAT generated")
 
         # ── Write bootstrap files ─────────────────────────────────────────────
         os.makedirs(BOOTSTRAP_DIR, exist_ok=True)
 
-        token_file = os.path.join(BOOTSTRAP_DIR, "login-token")
         with open(token_file, "w") as f:
             f.write(login_token)
         os.chmod(token_file, 0o644)
