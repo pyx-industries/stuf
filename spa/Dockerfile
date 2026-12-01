@@ -24,6 +24,10 @@ COPY src/ ./src/
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh
 RUN chmod +x /app/docker-entrypoint.sh
 
+# Reads a Zitadel-generated env file at start (docker/with-generated-env.sh),
+# from the "wrapper" build context: ./docker, which is outside this one.
+COPY --from=wrapper with-generated-env.sh /stuf/with-generated-env.sh
+
 # Use entrypoint with "dev" argument
 ENTRYPOINT ["/app/docker-entrypoint.sh", "dev"]
 
@@ -55,6 +59,9 @@ COPY --from=build /app/build /usr/share/nginx/html
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 COPY nginx-entrypoint.sh /docker-entrypoint.d/10-runtime-config.sh
 RUN chmod +x /docker-entrypoint.d/10-runtime-config.sh
+
+# As in the development stage, from the "wrapper" build context.
+COPY --from=wrapper with-generated-env.sh /stuf/with-generated-env.sh
 
 EXPOSE 80
 
