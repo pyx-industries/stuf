@@ -195,6 +195,8 @@ services:
     build:
       context: ../../api
       dockerfile: Dockerfile
+      additional_contexts:
+        wrapper: ../../docker
     ports:
       - "8100:8000" # Different port
     environment:
@@ -234,6 +236,8 @@ services:
     build:
       context: ../../spa
       dockerfile: Dockerfile
+      additional_contexts:
+        wrapper: ../../docker
       target: ${SPA_BUILD_TARGET:-production}
     ports:
       - "3100:${SPA_CONTAINER_PORT:-80}"

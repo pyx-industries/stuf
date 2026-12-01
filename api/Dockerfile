@@ -21,6 +21,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY --chown=stuf:stuf . .
 
+# Reads a Zitadel-generated env file at start (docker/with-generated-env.sh),
+# from the "wrapper" build context: ./docker, which is outside this one.
+COPY --from=wrapper with-generated-env.sh /stuf/with-generated-env.sh
+
 EXPOSE 8000
 
 # ============================================================================
