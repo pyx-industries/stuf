@@ -95,7 +95,13 @@ class FakeZitadel:
         try:
             jwt.decode(
                 body.get("assertion", ""),
-                options={"verify_signature": False},
+                # Without the signature check PyJWT skips the audience check
+                # too, unless asked for it.
+                options={
+                    "verify_signature": False,
+                    "verify_aud": True,
+                    "require": ["aud"],
+                },
                 audience=self.issuer,
             )
         except jwt.InvalidTokenError as e:
@@ -142,9 +148,9 @@ class FakeZitadel:
     def create_human(self, body):
         user = {
             "id": self.new_id(),
+            **body,
             "kind": "human",
             "email": body["email"]["email"],
-            **body,
         }
         self.users.append(user)
         return {"userId": user["id"]}

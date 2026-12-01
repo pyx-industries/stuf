@@ -1,9 +1,10 @@
 """provision.py against a faked Zitadel (conftest.FakeZitadel)."""
 
+import httpx
+import jwt
+import provision
 import pytest
 from fake_zitadel import FakeZitadel
-
-import provision
 
 
 def public_fixture(**apps):
@@ -74,9 +75,11 @@ def test_external_domain_is_sent_as_host_on_every_call(run, dev_fixture):
 def test_without_external_domain_a_proxied_zitadel_refuses(run, dev_fixture):
     zitadel = FakeZitadel(external_domain="auth.example.com")
 
-    with pytest.raises(RuntimeError, match="discovery"):
+    with pytest.raises(RuntimeError, match="404.*ZITADEL_EXTERNALDOMAIN"):
         run(zitadel, dev_fixture)
 
+    # Refused at once: a 404 for the wrong domain isn't retried.
+    assert len(zitadel.requests) == 1
     assert zitadel.projects == []
 
 
@@ -189,3 +192,75 @@ def test_fixture_without_api_fails_before_any_call(zitadel, run, monkeypatch):
         run(zitadel, fixture)
 
     assert zitadel.requests == []
+
+
+@pytest.mark.parametrize(
+    "apps",
+    [
+        {"api": None},
+        {"api": {}},
+        {"api": {"name": "stuf-api"}, "spa": None},
+        {"api": {"name": "stuf-api"}, "cli": {}},
+    ],
+)
+def test_app_without_a_name_fails_before_any_call(zitadel, run, monkeypatch, apps):
+    monkeypatch.setenv("STUF_OWNER_PASSWORD", "from-the-environment")
+    fixture = public_fixture()
+    fixture["apps"] = apps
+
+    with pytest.raises(RuntimeError, match="needs a name"):
+        run(zitadel, fixture)
+
+    assert zitadel.requests == []
+
+
+def test_existing_users_password_is_not_read(zitadel, run, monkeypatch):
+    monkeypatch.setenv("STUF_OWNER_PASSWORD", "from-the-environment")
+    monkeypatch.delenv("UNUSED_ADMIN_PASSWORD", raising=False)
+    fixture = public_fixture()
+    fixture["human_users"].append(
+        {
+            "existing": True,
+            "email": "admin@example.com",
+            "password": "${UNUSED_ADMIN_PASSWORD}",
+        }
+    )
+
+    run(zitadel, fixture)
+
+
+# ── The fake itself ───────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "claims, status",
+    [
+        ({"aud": ["http://localhost:8080"]}, 200),
+        ({"aud": ["http://elsewhere:8080"]}, 400),
+        ({}, 400),
+    ],
+)
+def test_fake_takes_an_assertion_only_for_its_issuer(zitadel, claims, status):
+    assertion = jwt.encode(
+        {"iss": "sa", "sub": "sa", **claims},
+        "not-checked-by-the-fake-" * 2,
+        algorithm="HS256",
+    )
+    with httpx.Client(
+        transport=zitadel.transport, base_url="http://localhost:8080"
+    ) as client:
+        resp = client.post("/oauth/v2/token", data={"assertion": assertion})
+
+    assert resp.status_code == status
+
+
+def test_fake_finds_a_created_human_by_email(zitadel):
+    user_id = zitadel.create_human(
+        {"username": "u", "email": {"email": "u@example.com"}}
+    )["userId"]
+
+    found = zitadel.search_users(
+        {"queries": [{"emailQuery": {"emailAddress": "u@example.com"}}]}
+    )
+
+    assert found == {"result": [{"id": user_id}]}

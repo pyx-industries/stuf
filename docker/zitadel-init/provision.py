@@ -87,6 +87,8 @@ def resolve_passwords(fixture):
     before it has created anything. Other passwords are taken as written.
     """
     for user_def in fixture.get("human_users", []):
+        if user_def.get("existing"):
+            continue  # its password is Zitadel's own, never sent
         password = user_def.get("password")
         if not isinstance(password, str):
             continue
@@ -98,7 +100,7 @@ def resolve_passwords(fixture):
         if not value:
             raise RuntimeError(
                 f"Password for user {user_def.get('username')!r} is ${{{name}}}, "
-                f"but {name} is not set"
+                f"but {name} is not set or is empty"
             )
         user_def["password"] = value
 
@@ -138,6 +140,13 @@ def get_issuer_url(client):
             resp = client.get("/.well-known/openid-configuration", timeout=5)
             resp.raise_for_status()
             return resp.json()["issuer"]
+        except httpx.HTTPStatusError as e:
+            if e.response.is_client_error:  # Zitadel answered; retrying won't help
+                raise RuntimeError(
+                    f"OIDC discovery answered {e.response.status_code}: {e.response.text[:200]} "
+                    "(is ZITADEL_EXTERNALDOMAIN Zitadel's external domain?)"
+                ) from e
+            time.sleep(2)
         except Exception:
             time.sleep(2)
     raise RuntimeError("Could not reach Zitadel OIDC discovery endpoint")
@@ -199,6 +208,9 @@ def main(transport=None):
     apps = fixture.get("apps") or {}
     if "api" not in apps:
         raise RuntimeError("The fixture has no apps.api: the API app is the tokens' audience")
+    for app_name, app_cfg in apps.items():
+        if not isinstance(app_cfg, dict) or not app_cfg.get("name"):
+            raise RuntimeError(f"The fixture's apps.{app_name} needs a name")
 
     print(f"Waiting for machine key at {MACHINE_KEY_PATH} ...")
     key_data = wait_for_machine_key(MACHINE_KEY_PATH)
