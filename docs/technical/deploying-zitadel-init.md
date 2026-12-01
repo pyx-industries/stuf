@@ -90,7 +90,7 @@ human_users:
     roles: [admin]                # on the project
     collections:                  # the collections claim
       shared: [read, write]
-    disabled: false               # true deactivates the user
+    disabled: true                # optional: deactivates the user
   - existing: true                # made by Zitadel's first instance
     email: admin@example.com      # looked up by email
     roles: [admin]
@@ -106,8 +106,14 @@ machine_users:
       shared: [read]
 ```
 
-Each app named must have a `name`; an empty entry is refused rather than taken
-as absent. A password written as `${NAME}` is read from the variable `NAME`
+The fixture is checked before anything is sent to Zitadel, and the run stops,
+naming what's missing, if any of these is: `project.name`; each role's `key`
+and `displayName`; `apps.api`, and a `name` for each app named (an empty entry
+is refused rather than taken as absent); the SPA's `redirectUris` and
+`postLogoutRedirectUris`; a human user's `username`, `firstName`, `lastName`,
+`email` and `password` (only `email` with `existing: true`); and a machine
+user's `username` and `name`. `project.roles`, `human_users` and
+`machine_users` may be left out. A password written as `${NAME}` is read from the variable `NAME`
 before anything is sent to Zitadel, and the run stops, naming the variable, if
 it's unset or empty. A user with `existing: true` never has a password sent.
 
@@ -143,12 +149,12 @@ IDs. What it finds, it treats like this:
 
 | Found | On a re-run |
 |---|---|
-| The project, its roles, the apps | Used as they are. A role or app the fixture adds is created; an app's settings (redirect URIs, `devMode`) aren't changed. |
-| The Action | Its script is updated if it differs from the image's. Its trigger is set if it isn't. |
-| A human user | Its roles and `collections` are set to the fixture's, and it's deactivated if the fixture says `disabled`. Its profile, email and password are left as they are. |
+| The project, its roles, the apps | Used as they are. A role or app the fixture adds is created. An app's settings aren't changed: the log warns if its `devMode` or redirect URIs differ from the fixture's. An app of the other kind (API for OIDC, or the reverse) with the fixture's name stops the run. |
+| The Action | Its script is updated if it differs from the image's, it's reactivated if it was deactivated, and its trigger is set if it isn't. |
+| A human user | Its roles and `collections` are set to the fixture's, and it's deactivated if the fixture says `disabled`. A user that's inactive stays so, even if the fixture doesn't say `disabled` (it may have been deactivated by hand): reactivate it in Zitadel's console. Its profile, email and password are left as they are. |
 | A machine user | Its roles and `collections` are set to the fixture's. |
-| The last machine user's secret | Kept from `generated.env`. Zitadel can't give a secret back, so if `generated.env` doesn't have it, a new one is generated and the log says so. |
-| `login-client` and its token | The token is kept from `login-token`, or a new one is made if the file has gone. |
+| The last machine user's secret | Kept from `generated.env` if Zitadel takes it. Zitadel can't give a secret back, so if `generated.env` doesn't have it, or has one Zitadel refuses (another instance's, say), a new one is generated and the log says so. |
+| `login-client` and its token | The token is kept from `login-token` if Zitadel takes it, or else a new one is made. |
 
 So when the bootstrap directory is lost, a re-run with the same machine key
 recovers it: the same IDs, a new machine-user secret and a new login token.

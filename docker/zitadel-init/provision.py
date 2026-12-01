@@ -86,14 +86,49 @@ def load_fixture():
     return fixture
 
 
+def require(item, keys, where):
+    for key in keys:
+        if not isinstance(item, dict) or item.get(key) in (None, ""):
+            raise RuntimeError(f"The fixture's {where} needs {key}")
+
+
+def check_fixture(fixture):
+    """Stop on a fixture that would fail part-way, before any call to Zitadel.
+
+    The lists may be left out (or empty); what they hold must be complete.
+    """
+    apps = fixture.get("apps") or {}
+    if "api" not in apps:
+        raise RuntimeError("The fixture has no apps.api: the API app is the tokens' audience")
+    for app_name, app_cfg in apps.items():
+        if not isinstance(app_cfg, dict) or not app_cfg.get("name"):
+            raise RuntimeError(f"The fixture's apps.{app_name} needs a name")
+    if "spa" in apps:
+        require(apps["spa"], ["redirectUris", "postLogoutRedirectUris"], "apps.spa")
+    require(fixture.get("project"), ["name"], "project")
+    project = fixture["project"]
+    project["roles"] = project.get("roles") or []
+    for i, role in enumerate(project["roles"]):
+        require(role, ["key", "displayName"], f"project.roles[{i}]")
+    for part in ("human_users", "machine_users"):
+        fixture[part] = fixture.get(part) or []
+    for i, user in enumerate(fixture["human_users"]):
+        keys = ["email"] if isinstance(user, dict) and user.get("existing") else [
+            "username", "firstName", "lastName", "email", "password"]
+        require(user, keys, f"human_users[{i}]")
+    for i, user in enumerate(fixture["machine_users"]):
+        require(user, ["username", "name"], f"machine_users[{i}]")
+    return apps
+
+
 def resolve_passwords(fixture):
     """Replace each human user's ${NAME} password with the variable's value.
 
     Done before any call to Zitadel, so a missing variable stops the run
     before it has created anything. Other passwords are taken as written.
     """
-    for user_def in fixture.get("human_users", []):
-        if user_def.get("existing"):
+    for user_def in fixture.get("human_users") or []:
+        if not isinstance(user_def, dict) or user_def.get("existing"):
             continue  # its password is Zitadel's own, never sent
         password = user_def.get("password")
         if not isinstance(password, str):
@@ -229,8 +264,17 @@ def ensure_app(client, project_id, kind, body):
     found = find(client, f"/management/v1/projects/{project_id}/apps/_search",
                  {"nameQuery": text_equals("name", body["name"])})
     if found:
+        config = found.get(f"{kind}Config")
+        if config is None:
+            raise RuntimeError(
+                f"The project's app '{body['name']}' isn't an {kind} app, as the fixture's is"
+            )
         print(f"Found {kind} app '{body['name']}'")
-        return (found.get("oidcConfig") or found.get("apiConfig"))["clientId"]
+        # An app found keeps its settings. Zitadel leaves out false and empty values.
+        for key in ("devMode", "redirectUris", "postLogoutRedirectUris"):
+            if key in body and config.get(key, type(body[key])()) != body[key]:
+                print(f"  WARNING: its {key} isn't the fixture's, and a re-run doesn't change it")
+        return config["clientId"]
     print(f"Creating {kind} app '{body['name']}' ...")
     return api(client, "post", f"/management/v1/projects/{project_id}/apps/{kind}",
                json=body)["clientId"]
@@ -253,6 +297,24 @@ def grant_roles(client, user_id, project_id, roles):
         print(f"    roles now {roles}")
 
 
+def secret_works(client, client_id, secret):
+    """Whether Zitadel takes this client secret: one from another instance it won't."""
+    request = client.build_request("POST", "/oauth/v2/token", data={
+        "grant_type": "client_credentials",
+        "scope": "openid",
+        "client_id": client_id,
+        "client_secret": secret,
+    }, headers={"Content-Type": "application/x-www-form-urlencoded"})
+    del request.headers["Authorization"]  # the secret is the only credential
+    return client.send(request).is_success
+
+
+def token_works(client, token):
+    """Whether Zitadel takes this PAT."""
+    return client.get("/auth/v1/users/me",
+                      headers={"Authorization": f"Bearer {token}"}).is_success
+
+
 def read_generated_env():
     """What an earlier run wrote to generated.env, if it's still there."""
     try:
@@ -266,12 +328,7 @@ def main(transport=None):
     """Provision the fixture. `transport` replaces the network, for tests."""
     print(f"Loading fixture from {FIXTURE_PATH} ...")
     fixture = load_fixture()
-    apps = fixture.get("apps") or {}
-    if "api" not in apps:
-        raise RuntimeError("The fixture has no apps.api: the API app is the tokens' audience")
-    for app_name, app_cfg in apps.items():
-        if not isinstance(app_cfg, dict) or not app_cfg.get("name"):
-            raise RuntimeError(f"The fixture's apps.{app_name} needs a name")
+    apps = check_fixture(fixture)
 
     print(f"Waiting for machine key at {MACHINE_KEY_PATH} ...")
     key_data = wait_for_machine_key(MACHINE_KEY_PATH)
@@ -409,6 +466,10 @@ def main(transport=None):
             api(client, "put", f"/management/v1/actions/{action['id']}", json=action_body)
         else:
             print("Found 'preAccessTokenCreation' action")
+        if action.get("state") == "ACTION_STATE_INACTIVE":
+            # Without it, tokens lose collections, preferred_username and idtyp.
+            print("  it was deactivated: reactivating it")
+            api(client, "post", f"/management/v1/actions/{action['id']}/_reactivate", json={})
         action_id = action["id"]
         print(f"  action_id={action_id}")
 
@@ -477,9 +538,13 @@ def main(transport=None):
                 # Zitadel replaces a key's value, so this is safe to repeat.
                 set_collections_metadata(client, user_id, user_def["collections"])
 
-            if user_def.get("disabled") and user.get("state") != "USER_STATE_INACTIVE":
+            inactive = user.get("state") == "USER_STATE_INACTIVE"
+            if user_def.get("disabled") and not inactive:
                 api(client, "post", f"/management/v1/users/{user_id}/_deactivate", json={})
                 print(f"    (deactivated)")
+            elif inactive and not user_def.get("disabled"):
+                # Never reactivated here: it may have been deactivated by hand.
+                print("    (inactive, though the fixture doesn't say disabled: left so)")
 
         # ── Machine users ─────────────────────────────────────────────────────
         # generated.env carries the last one's secret. Zitadel can't give a
@@ -512,21 +577,25 @@ def main(transport=None):
             if mu_def.get("collections"):
                 set_collections_metadata(client, mu_id, mu_def["collections"])
 
+            # The secret is checked, not only found: a run that created the
+            # user and stopped before writing leaves another instance's there.
+            previous_secret = previous.get("ZITADEL_BACKUP_SERVICE_CLIENT_SECRET")
             if (
                 written and not created
                 and previous.get("ZITADEL_BACKUP_SERVICE_CLIENT_ID") == mu_def["username"]
-                and previous.get("ZITADEL_BACKUP_SERVICE_CLIENT_SECRET")
+                and previous_secret
+                and secret_works(client, mu_def["username"], previous_secret)
             ):
                 machine_client_id = mu_def["username"]
-                machine_client_secret = previous["ZITADEL_BACKUP_SERVICE_CLIENT_SECRET"]
-                print("    secret kept from generated.env")
+                machine_client_secret = previous_secret
+                print(f"    client_id={machine_client_id}, secret kept from generated.env")
             elif created or written:
                 if not created:
-                    print("    secret not in generated.env: generating a new one")
+                    print("    no working secret in generated.env: generating a new one")
                 secret_resp = api(client, "put", f"/management/v1/users/{mu_id}/secret", json={})
                 machine_client_id = secret_resp.get("clientId", mu_def["username"])
                 machine_client_secret = secret_resp.get("clientSecret", "")
-            print(f"    client_id={machine_client_id}")
+                print(f"    client_id={machine_client_id}")
 
         # ── Login-client machine user (infrastructure, not in fixture) ────────
         login_user = find_user(client, "login-client")
@@ -552,18 +621,20 @@ def main(transport=None):
             })
         print("  Granted IAM_LOGIN_CLIENT")
 
-        # Zitadel can't give a PAT back either: keep the one written before,
-        # unless the user is new or the file has gone.
+        # Zitadel can't give a PAT back either: keep the one written before
+        # if Zitadel takes it, else mint a new one.
         token_file = os.path.join(BOOTSTRAP_DIR, "login-token")
         login_token = None
         if not login_created and os.path.exists(token_file):
             with open(token_file) as f:
                 login_token = f.read().strip() or None
+            if login_token and not token_works(client, login_token):
+                login_token = None
         if login_token:
             print("  PAT kept from login-token")
         else:
             if not login_created:
-                print("  login-token missing: minting a new PAT")
+                print("  no working PAT in login-token: minting a new one")
             pat_resp = api(client, "post", f"/management/v1/users/{login_user_id}/pats", json={
                 "expirationDate": "2099-01-01T00:00:00Z",
             })

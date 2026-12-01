@@ -63,6 +63,12 @@ class FakeZitadel:
             ("POST", r"/management/v1/actions/_search", self.search_actions),
             ("POST", r"/management/v1/actions", self.create_action),
             ("PUT", r"/management/v1/actions/(\w+)", self.update_action),
+            (
+                "POST",
+                r"/management/v1/actions/(\w+)/_reactivate",
+                self.reactivate_action,
+            ),
+            ("GET", r"/auth/v1/users/me", self.users_me),
             ("GET", r"/management/v1/flows/(\d+)", self.get_flow),
             ("POST", r"/management/v1/flows/(\d+)/trigger/(\d+)", self.set_trigger),
             ("POST", r"/management/v1/users/_search", self.search_users),
@@ -90,9 +96,10 @@ class FakeZitadel:
         for method, pattern, handler in self.routes:
             match = re.fullmatch(pattern, request.url.path)
             if method == request.method and match:
+                self.authorization = request.headers.get("authorization")
                 if (
-                    handler not in (self.discovery, self.token)
-                    and request.headers.get("authorization") != f"Bearer {ACCESS_TOKEN}"
+                    handler not in (self.discovery, self.token, self.users_me)
+                    and self.authorization != f"Bearer {ACCESS_TOKEN}"
                 ):
                     return httpx.Response(401, json={"message": "unauthenticated"})
                 if request.headers.get("content-type", "").startswith(
@@ -113,6 +120,21 @@ class FakeZitadel:
         return {"issuer": self.issuer}
 
     def token(self, body):
+        if body.get("grant_type") == "client_credentials":
+            # Only a machine user's latest secret works.
+            user = next(
+                (u for u in self.users if u["userName"] == body.get("client_id")), None
+            )
+            latest = [s for u, s in self.secrets if user and u == user["id"]][-1:]
+            if latest != [body.get("client_secret")]:
+                return httpx.Response(
+                    400,
+                    json={
+                        "error": "invalid_request",
+                        "error_description": "Errors.User.Machine.Secret.Invalid",
+                    },
+                )
+            return {"access_token": "machine-token", "token_type": "Bearer"}
         # Zitadel takes a JWT assertion only with its own issuer as audience.
         try:
             jwt.decode(
@@ -172,7 +194,15 @@ class FakeZitadel:
             {
                 "id": a["appId"],
                 "name": a["name"],
-                f"{a['kind']}Config": {"clientId": a["clientId"]},
+                # Zitadel leaves out false and empty values.
+                f"{a['kind']}Config": {
+                    "clientId": a["clientId"],
+                    **{
+                        k: a[k]
+                        for k in ("devMode", "redirectUris", "postLogoutRedirectUris")
+                        if a.get(k)
+                    },
+                },
             }
             for a in self.apps
             if a["projectId"] == project_id
@@ -182,7 +212,7 @@ class FakeZitadel:
     def create_action(self, body):
         if any(a["name"] == body["name"] for a in self.actions):
             return exists("Action")
-        action = {"id": self.new_id(), **body}
+        action = {"id": self.new_id(), "state": "ACTION_STATE_ACTIVE", **body}
         self.actions.append(action)
         return {"id": action["id"]}
 
@@ -195,6 +225,19 @@ class FakeZitadel:
             return no_changes()
         action.update(body)
         return {}
+
+    def reactivate_action(self, body, action_id):
+        action = next(a for a in self.actions if a["id"] == action_id)
+        if action["state"] == "ACTION_STATE_ACTIVE":
+            return no_changes("Action is not inactive")
+        action["state"] = "ACTION_STATE_ACTIVE"
+        return {}
+
+    def users_me(self, body):
+        # A PAT works until it expires (an older one is not revoked by a newer).
+        if not any(self.authorization == f"Bearer {t}" for _, t in self.pats):
+            return httpx.Response(401, json={"message": "unauthenticated"})
+        return {"user": {}}
 
     def get_flow(self, body, flow):
         return {
@@ -343,12 +386,20 @@ def result(items, body, filters):
 
     `filters` maps each query type the route takes to its field in the query
     and the item's field (or a function of the item). A query of any other
-    type fails the test, so a search the fake doesn't do can't pass unseen.
+    type, or a text query by any method but equals, fails the test, so a
+    search the fake doesn't do can't pass unseen.
     """
     for query in body.get("queries", []):
         ((kind, value),) = query.items()
         if kind not in filters:
             raise AssertionError(f"the fake doesn't search by {kind}")
+        if (
+            value.get("method", "TEXT_QUERY_METHOD_EQUALS")
+            != "TEXT_QUERY_METHOD_EQUALS"
+        ):
+            raise AssertionError(
+                f"the fake searches only by equals, not {value['method']}"
+            )
         field, item_field = filters[kind]
         wanted = value[field]
         get = item_field if callable(item_field) else lambda i, f=item_field: i.get(f)
