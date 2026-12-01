@@ -12,6 +12,9 @@ project:
     - key: service
       displayName: Service Account
 
+# Each app is created only if named here, except api (the tokens' audience),
+# which is required. spa takes devMode (default true, which allows http://
+# redirect URIs); a public instance sets it to false.
 apps:
   spa:
     name: stuf-spa
@@ -37,6 +40,7 @@ apps:
 # Users with existing: true are created by ZITADEL_FIRSTINSTANCE_* env vars.
 # The script looks them up by email and applies roles + collections metadata
 # without creating or changing their password.
+# A password written as ${NAME} is read from the environment variable NAME.
 human_users:
   - existing: true
     email: admin@example.com

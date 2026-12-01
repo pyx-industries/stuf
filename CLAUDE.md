@@ -83,6 +83,7 @@ All services configured via environment variables with development defaults:
 - **Unit tests** (`tests/unit/`): Fast, fully mocked
 - **Integration tests** (`tests/integration/`): API tests with mocked external services
 - **E2E tests** (`tests/e2e/`): Full workflow tests requiring Docker services
+- **zitadel-init tests** (`docker/zitadel-init/tests/`): `provision.py` against a faked Zitadel (`fake_zitadel.py`, an httpx transport); `make test` runs them after the API's
 - **Shared fixtures** in `conftest.py` files for consistent test data
 
 ## Security Model

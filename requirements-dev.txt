@@ -12,5 +12,9 @@ freezegun
 responses
 testcontainers
 pytest-docker
+# docker/zitadel-init/tests (its other requirements, unpinned: httpx is pinned by api/)
+PyJWT
+PyYAML
+cryptography
 mkdocs
 mkdocs-material

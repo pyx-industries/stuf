@@ -127,6 +127,8 @@ clean:
 test: $(VENV_DIR)/dev-requirements.stamp
 	@echo "Running fast tests (unit + integration)..."
 	@$(PYTEST) -m "not e2e"
+	@echo "Running zitadel-init's tests (Zitadel faked)..."
+	@$(PYTHON) -m pytest docker/zitadel-init/tests --tb=short -v
 
 # Run end-to-end tests (API + browser) against Zitadel.
 # After the Zitadel stack starts and init completes, the generated.env is written to
