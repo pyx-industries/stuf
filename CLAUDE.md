@@ -132,7 +132,7 @@ All services configured via environment variables with development defaults:
 ## Development Workflow
 
 ### Authentication Setup
-1. Zitadel is provisioned by `docker/zitadel-init/` (run by `make spa-dev` or `docker compose --profile zitadel up`)
+1. Zitadel is provisioned by `docker/zitadel-init/` (run by `make spa-dev` or `docker compose --profile zitadel up`); it is safe to re-run against a provisioned Zitadel, and `docs/technical/deploying-zitadel-init.md` describes deploying it
 2. Default admin user: `admin@example.com` / `Password1!`
 3. Collection permissions stored in JWT collections claim as JSON: `{"collection-name": ["read", "write", "delete"]}`
 4. Service accounts: Zitadel machine users with JWT access tokens
