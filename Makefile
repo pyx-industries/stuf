@@ -31,6 +31,7 @@ GIT_TAG = $(shell git describe --tags --exact-match 2>/dev/null || echo "")
 # Container image names
 API_IMAGE = $(IMAGE_PREFIX)-api
 SPA_IMAGE = $(IMAGE_PREFIX)-spa
+ZITADEL_INIT_IMAGE = $(IMAGE_PREFIX)-zitadel-init
 
 # Default target - show help
 help:
@@ -251,11 +252,14 @@ build-containers:
 	@echo "Building containers for publishing..."
 	@echo "API Image: $(API_IMAGE)"
 	@echo "SPA Image: $(SPA_IMAGE)"
+	@echo "Zitadel init Image: $(ZITADEL_INIT_IMAGE)"
 	@echo ""
 	@echo "Building API container..."
-	@docker build --target production -t $(API_IMAGE):latest ./api
+	@docker build --target production --build-context wrapper=./docker -t $(API_IMAGE):latest ./api
 	@echo "Building SPA container..."
-	@docker build --target production -t $(SPA_IMAGE):latest ./spa
+	@docker build --target production --build-context wrapper=./docker -t $(SPA_IMAGE):latest ./spa
+	@echo "Building zitadel-init container..."
+	@docker build -t $(ZITADEL_INIT_IMAGE):latest ./docker/zitadel-init
 	@echo "All containers built successfully!"
 
 # Tag and push containers (used by CI)
@@ -270,14 +274,17 @@ publish-containers: build-containers
 	@echo "Tagging and pushing images..."
 	@docker tag $(API_IMAGE):latest $(API_IMAGE):$(GIT_COMMIT)
 	@docker tag $(SPA_IMAGE):latest $(SPA_IMAGE):$(GIT_COMMIT)
+	@docker tag $(ZITADEL_INIT_IMAGE):latest $(ZITADEL_INIT_IMAGE):$(GIT_COMMIT)
 	@if [ "$(GIT_BRANCH)" = "master" ] || [ "$(GIT_BRANCH)" = "main" ]; then \
 		echo "Pushing latest tags for main branch..."; \
 		docker push $(API_IMAGE):latest; \
 		docker push $(SPA_IMAGE):latest; \
+		docker push $(ZITADEL_INIT_IMAGE):latest; \
 	fi
 	@echo "Pushing commit-specific tags..."
 	@docker push $(API_IMAGE):$(GIT_COMMIT)
 	@docker push $(SPA_IMAGE):$(GIT_COMMIT)
+	@docker push $(ZITADEL_INIT_IMAGE):$(GIT_COMMIT)
 	@echo "Successfully published all containers!"
 
 # Push with development tags (for feature branches)
@@ -290,8 +297,10 @@ publish-dev: build-containers
 	@echo "$${GITHUB_TOKEN:-$$REGISTRY_TOKEN}" | docker login $(REGISTRY) -u $${GITHUB_ACTOR:-token} --password-stdin
 	@docker tag $(API_IMAGE):latest $(API_IMAGE):$(GIT_BRANCH)-$(GIT_COMMIT)
 	@docker tag $(SPA_IMAGE):latest $(SPA_IMAGE):$(GIT_BRANCH)-$(GIT_COMMIT)
+	@docker tag $(ZITADEL_INIT_IMAGE):latest $(ZITADEL_INIT_IMAGE):$(GIT_BRANCH)-$(GIT_COMMIT)
 	@docker push $(API_IMAGE):$(GIT_BRANCH)-$(GIT_COMMIT)
 	@docker push $(SPA_IMAGE):$(GIT_BRANCH)-$(GIT_COMMIT)
+	@docker push $(ZITADEL_INIT_IMAGE):$(GIT_BRANCH)-$(GIT_COMMIT)
 	@echo "Published development containers with tags: $(GIT_BRANCH)-$(GIT_COMMIT)"
 
 # Push with release tags (requires git tag)
@@ -309,8 +318,11 @@ publish-release: build-containers
 	@echo "$${GITHUB_TOKEN:-$$REGISTRY_TOKEN}" | docker login $(REGISTRY) -u $${GITHUB_ACTOR:-token} --password-stdin
 	@docker tag $(API_IMAGE):latest $(API_IMAGE):$(GIT_TAG)
 	@docker tag $(SPA_IMAGE):latest $(SPA_IMAGE):$(GIT_TAG)
+	@docker tag $(ZITADEL_INIT_IMAGE):latest $(ZITADEL_INIT_IMAGE):$(GIT_TAG)
 	@docker push $(API_IMAGE):$(GIT_TAG)
 	@docker push $(SPA_IMAGE):$(GIT_TAG)
+	@docker push $(ZITADEL_INIT_IMAGE):$(GIT_TAG)
 	@docker push $(API_IMAGE):latest
 	@docker push $(SPA_IMAGE):latest
+	@docker push $(ZITADEL_INIT_IMAGE):latest
 	@echo "Published release containers with tag: $(GIT_TAG)"

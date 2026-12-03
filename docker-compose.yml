@@ -20,6 +20,8 @@ services:
       context: ./api
       dockerfile: Dockerfile
       target: production
+      additional_contexts:
+        wrapper: ./docker
     ports:
       - "${API_PORT:-8000}:8000"
     # The OIDC keys that zitadel-init generates come from
@@ -46,7 +48,6 @@ services:
       - S3_REGION=${S3_REGION:-}
       - S3_BUCKET_NAME=${S3_BUCKET_NAME:-stuf-uploads}
     volumes:
-      - ./docker/with-generated-env.sh:/stuf/with-generated-env.sh:ro
       - ./.zitadel-bootstrap:/bootstrap:ro
     depends_on:
       rustfs:
@@ -61,6 +62,8 @@ services:
       context: ./spa
       dockerfile: Dockerfile
       target: production
+      additional_contexts:
+        wrapper: ./docker
     ports:
       - "${SPA_PORT:-3000}:80"
     # OIDC_AUTHORITY and OIDC_CLIENT_ID as the api's OIDC keys above. The
@@ -78,7 +81,6 @@ services:
       - OIDC_CLIENT_ID
       - OIDC_SCOPE=${OIDC_SCOPE:-openid profile email stuf:access}
     volumes:
-      - ./docker/with-generated-env.sh:/stuf/with-generated-env.sh:ro
       - ./.zitadel-bootstrap:/bootstrap:ro
     depends_on:
       - api

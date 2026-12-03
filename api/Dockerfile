@@ -21,6 +21,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY --chown=stuf:stuf . .
 
+# Reads a Zitadel-generated env file at start (docker/with-generated-env.sh),
+# from the "wrapper" build context: ./docker, which is outside this one.
+COPY --from=wrapper with-generated-env.sh /stuf/with-generated-env.sh
+
 EXPOSE 8000
 
 # ============================================================================
@@ -36,7 +40,7 @@ CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
 # ============================================================================
 # Production stage - no --reload; multiple workers. This is the published
 # image (`make build-containers` builds --target production). Ordered last so
-# a target-less `docker build ./api` also yields the production image.
+# a target-less `docker build --build-context wrapper=./docker ./api` also yields the production image.
 # ============================================================================
 FROM base AS production
 
