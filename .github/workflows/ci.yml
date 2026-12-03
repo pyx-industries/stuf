@@ -126,6 +126,18 @@ jobs:
           path: tests/e2e-browser/reports/
           retention-days: 3
 
+  compose-tests:
+    name: Compose Tests (sign in with compose alone)
+    runs-on: ubuntu-latest
+    needs: fast-tests
+    if: success()
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start the stack with compose alone and check it signs in
+        run: make test-compose
+
   publish-containers:
     name: Publish Container Images
     runs-on: ubuntu-latest
