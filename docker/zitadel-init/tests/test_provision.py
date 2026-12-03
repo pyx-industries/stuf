@@ -229,6 +229,272 @@ def test_existing_users_password_is_not_read(zitadel, run, monkeypatch):
     run(zitadel, fixture)
 
 
+# ── Re-running against a provisioned Zitadel ──────────────────────────────────
+
+
+def created(zitadel):
+    """How many of each thing the faked Zitadel holds."""
+    return {
+        name: len(getattr(zitadel, name))
+        for name in ("projects", "roles", "apps", "actions", "triggers", "users")
+        + ("grants", "metadata", "members", "deactivated")
+    }
+
+
+def test_second_run_creates_nothing_and_writes_the_same(
+    zitadel, run, dev_fixture, tmp_path
+):
+    first = run(zitadel, dev_fixture)
+    token = (tmp_path / "bootstrap" / "login-token").read_text()
+    before = created(zitadel)
+    secrets, pats = list(zitadel.secrets), list(zitadel.pats)
+
+    second = run(zitadel, dev_fixture)
+
+    assert second == first
+    assert (tmp_path / "bootstrap" / "login-token").read_text() == token
+    assert created(zitadel) == before
+    assert (zitadel.secrets, zitadel.pats) == (secrets, pats)
+
+
+def test_run_after_losing_the_bootstrap_dir_recovers_it(
+    zitadel, run, dev_fixture, tmp_path, capsys
+):
+    bootstrap = tmp_path / "bootstrap"
+    first = run(zitadel, dev_fixture)
+    token = (bootstrap / "login-token").read_text()
+    before = created(zitadel)
+    for f in bootstrap.iterdir():
+        f.unlink()
+    bootstrap.rmdir()
+
+    second = run(zitadel, dev_fixture)
+
+    secret = "ZITADEL_BACKUP_SERVICE_CLIENT_SECRET"
+    assert second[secret] != first[secret]
+    assert second[secret] == zitadel.secrets[-1][1]
+    assert {**second, secret: None} == {**first, secret: None}
+    assert (bootstrap / "login-token").read_text() == zitadel.pats[-1][1] != token
+    assert created(zitadel) == before
+    out = capsys.readouterr().out
+    assert "no working secret in generated.env: generating a new one" in out
+    assert "no working PAT in login-token: minting a new one" in out
+
+
+def test_rerun_brings_roles_and_collections_in_line_with_the_fixture(
+    zitadel, run, dev_fixture
+):
+    run(zitadel, dev_fixture)
+    testuser = next(
+        u for u in dev_fixture["human_users"] if u.get("username") == "testuser"
+    )
+    testuser["roles"] = ["admin", "trust-architect"]
+    testuser["collections"] = {"shared": ["read"]}
+
+    run(zitadel, dev_fixture)
+
+    assert zitadel.roles_of("testuser") == [["admin", "trust-architect"]]
+    assert zitadel.collections("testuser") == {"shared": ["read"]}
+
+
+def test_rerun_updates_the_actions_script_and_keeps_its_trigger(
+    zitadel, run, dev_fixture
+):
+    run(zitadel, dev_fixture)
+    action = zitadel.actions[0]
+    action["script"] = "an older image's script"
+
+    run(zitadel, dev_fixture)
+
+    assert len(zitadel.actions) == 1
+    assert action["script"] == provision.COLLECTIONS_ACTION_SCRIPT
+    assert zitadel.triggers == {("2", "5"): [action["id"]]}
+
+
+def test_run_after_an_interrupted_first_run_keeps_no_other_instances_credentials(
+    zitadel, run, dev_fixture, tmp_path, capsys
+):
+    # The bootstrap directory still holds an earlier instance's files, and a
+    # first run against this one created the users, then stopped.
+    run(FakeZitadel(), dev_fixture)
+    for name in ("backup-service", "login-client"):
+        zitadel.create_machine({"userName": name, "name": name})
+
+    env = run(zitadel, dev_fixture)
+
+    assert env["ZITADEL_BACKUP_SERVICE_CLIENT_SECRET"] == zitadel.secrets[-1][1]
+    assert (tmp_path / "bootstrap" / "login-token").read_text() == zitadel.pats[-1][1]
+    out = capsys.readouterr().out
+    assert "no working secret in generated.env" in out
+    assert "no working PAT in login-token" in out
+
+
+def test_rerun_reactivates_a_deactivated_action(zitadel, run, dev_fixture):
+    run(zitadel, dev_fixture)
+    zitadel.actions[0]["state"] = "ACTION_STATE_INACTIVE"
+
+    run(zitadel, dev_fixture)
+
+    assert zitadel.actions[0]["state"] == "ACTION_STATE_ACTIVE"
+
+
+def test_rerun_soon_after_a_reactivation_takes_it_as_done(
+    zitadel, run, dev_fixture, capsys
+):
+    run(zitadel, dev_fixture)
+    zitadel.actions[0]["state"] = "ACTION_STATE_INACTIVE"
+    zitadel.stale_action_state = "ACTION_STATE_INACTIVE"  # the search lags
+    run(zitadel, dev_fixture)
+
+    run(zitadel, dev_fixture)
+
+    assert zitadel.actions[0]["state"] == "ACTION_STATE_ACTIVE"
+    assert "active already" in capsys.readouterr().out
+
+
+def test_rerun_leaves_a_user_deactivated_by_hand(zitadel, run, dev_fixture, capsys):
+    run(zitadel, dev_fixture)
+    zitadel.user_named("testuser")["state"] = "USER_STATE_INACTIVE"
+
+    run(zitadel, dev_fixture)
+
+    assert zitadel.user_named("testuser")["state"] == "USER_STATE_INACTIVE"
+    assert "left so" in capsys.readouterr().out
+
+
+def test_an_app_of_the_other_kind_fails_clearly(zitadel, run, dev_fixture):
+    run(zitadel, dev_fixture)
+    zitadel.app_named("stuf-cli")["kind"] = "api"
+
+    with pytest.raises(RuntimeError, match="'stuf-cli' isn't an oidc app"):
+        run(zitadel, dev_fixture)
+
+
+def test_an_apps_changed_settings_are_warned_of_not_changed(
+    zitadel, run, dev_fixture, capsys
+):
+    run(zitadel, dev_fixture)
+    dev_fixture["apps"]["spa"]["redirectUris"] = ["https://stuf.example.com"]
+    dev_fixture["apps"]["spa"]["devMode"] = False
+
+    run(zitadel, dev_fixture)
+
+    out = capsys.readouterr().out
+    assert "WARNING: its devMode isn't the fixture's" in out
+    assert "WARNING: its redirectUris isn't the fixture's" in out
+    assert "postLogoutRedirectUris isn't" not in out
+    assert zitadel.app_named("stuf-spa")["devMode"] is True
+
+
+def test_an_apps_reordered_redirect_uris_are_not_warned_of(
+    zitadel, run, dev_fixture, capsys
+):
+    dev_fixture["apps"]["spa"]["redirectUris"] = ["http://a.test", "http://b.test"]
+    run(zitadel, dev_fixture)
+    dev_fixture["apps"]["spa"]["redirectUris"].reverse()
+
+    run(zitadel, dev_fixture)
+
+    assert "WARNING" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "app, key, value",
+    [
+        ("stuf-cli", "appType", "OIDC_APP_TYPE_WEB"),  # left out by Zitadel
+        ("stuf-cli", "grantTypes", ["OIDC_GRANT_TYPE_AUTHORIZATION_CODE"]),
+        ("stuf-spa", "appType", "OIDC_APP_TYPE_NATIVE"),
+    ],
+)
+def test_an_apps_changed_type_or_grants_are_warned_of_not_changed(
+    zitadel, run, dev_fixture, capsys, app, key, value
+):
+    run(zitadel, dev_fixture)
+    capsys.readouterr()
+    zitadel.app_named(app)[key] = value
+
+    run(zitadel, dev_fixture)
+
+    out = capsys.readouterr().out
+    assert f"WARNING: its {key} isn't the fixture's" in out
+    assert out.count("WARNING") == 1
+    assert zitadel.app_named(app)[key] == value
+
+
+def secret_check(request):
+    return b"client_credentials" in request.content
+
+
+def pat_check(request):
+    return request.url.path == "/auth/v1/users/me"
+
+
+@pytest.mark.parametrize("check", [secret_check, pat_check])
+def test_a_failed_check_of_a_kept_credential_stops_and_replaces_nothing(
+    zitadel, run, dev_fixture, tmp_path, check
+):
+    first = run(zitadel, dev_fixture)
+    token = (tmp_path / "bootstrap" / "login-token").read_text()
+    secrets, pats = list(zitadel.secrets), list(zitadel.pats)
+    zitadel.unavailable.append(check)
+
+    with pytest.raises(RuntimeError, match="answered 503"):
+        run(zitadel, dev_fixture)
+
+    assert (zitadel.secrets, zitadel.pats) == (secrets, pats)
+    assert run(zitadel, dev_fixture) == first
+    assert (tmp_path / "bootstrap" / "login-token").read_text() == token
+    assert (zitadel.secrets, zitadel.pats) == (secrets, pats)
+
+
+# ── The fixture's checks ──────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "path, key",
+    [
+        (["project"], "name"),
+        (["project", "roles", 0], "displayName"),
+        (["apps", "spa"], "redirectUris"),
+        (["human_users", 1], "firstName"),
+        (["human_users", 0], "email"),
+        (["machine_users", 0], "name"),
+    ],
+)
+def test_incomplete_fixture_fails_before_any_call(zitadel, run, dev_fixture, path, key):
+    item = dev_fixture
+    for step in path:
+        item = item[step]
+    del item[key]
+
+    with pytest.raises(RuntimeError, match=f"needs {key}"):
+        run(zitadel, dev_fixture)
+
+    assert zitadel.requests == []
+
+
+@pytest.mark.parametrize("part", ["human_users", "machine_users"])
+def test_a_users_role_the_project_lacks_fails_before_any_call(
+    zitadel, run, dev_fixture, part
+):
+    dev_fixture[part][0]["roles"] = ["admin", "admn"]
+
+    with pytest.raises(RuntimeError, match=r"\['admn'\] not in project.roles"):
+        run(zitadel, dev_fixture)
+
+    assert zitadel.requests == []
+
+
+def test_fixture_without_users_or_roles_provisions(zitadel, run, dev_fixture):
+    del dev_fixture["human_users"], dev_fixture["machine_users"]
+    dev_fixture["project"]["roles"] = None
+
+    env = run(zitadel, dev_fixture)
+
+    assert env["ZITADEL_BACKUP_SERVICE_CLIENT_ID"] == ""
+    assert zitadel.roles == []
+
+
 # ── The fake itself ───────────────────────────────────────────────────────────
 
 
@@ -263,4 +529,16 @@ def test_fake_finds_a_created_human_by_email(zitadel):
         {"queries": [{"emailQuery": {"emailAddress": "u@example.com"}}]}
     )
 
-    assert found == {"result": [{"id": user_id}]}
+    assert [u["id"] for u in found["result"]] == [user_id]
+
+
+def test_fake_refuses_what_exists_and_keeps_one_value_per_key(zitadel):
+    assert zitadel.create_project({"name": "stuf"})["id"]
+    assert zitadel.create_project({"name": "stuf"}).status_code == 409
+    assert zitadel.create_machine({"userName": "admin"}).status_code == 409
+
+    user_id = zitadel.users[0]["id"]
+    zitadel.set_metadata({"value": "b25l"}, user_id, "collections")
+    zitadel.set_metadata({"value": "dHdv"}, user_id, "collections")
+
+    assert zitadel.metadata == {(user_id, "collections"): "dHdv"}
