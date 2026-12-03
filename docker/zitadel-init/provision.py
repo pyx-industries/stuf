@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """
-Zitadel provisioning script for STUF development environment.
+Zitadel provisioning script for STUF.
 Reads instance fixture from FIXTURE_PATH (default: /fixtures/dev/instance.yaml)
 and mirrors it into Zitadel via the Management API.
+
+ZITADEL_DOMAIN is the URL the script calls Zitadel on. When Zitadel's external
+domain differs from that URL's host (a Zitadel behind a reverse proxy, called
+on the host's loopback), ZITADEL_EXTERNALDOMAIN names it, and every call sends
+it as the Host header, since Zitadel answers only requests for that domain.
 
 Writes /bootstrap/login-token (PAT for zitadel-login) and
 /bootstrap/generated.env: the generated client IDs, and the OIDC_* settings
@@ -12,6 +17,7 @@ the api and spa services take from them (docker/with-generated-env.sh).
 import base64
 import json
 import os
+import re
 import sys
 import time
 import uuid
@@ -25,6 +31,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.backends import default_backend
 
 ZITADEL_DOMAIN = os.environ.get("ZITADEL_DOMAIN", "http://localhost:8080")
+ZITADEL_EXTERNALDOMAIN = os.environ.get("ZITADEL_EXTERNALDOMAIN", "")
 MACHINE_KEY_PATH = os.environ.get("MACHINE_KEY_PATH", "/bootstrap/zitadel-admin-sa.json")
 BOOTSTRAP_DIR = os.environ.get("BOOTSTRAP_DIR", "/bootstrap")
 FIXTURE_PATH = os.environ.get("FIXTURE_PATH", "/fixtures/dev/instance.yaml")
@@ -62,9 +69,54 @@ function preAccessTokenCreation(ctx, api) {
 """
 
 
+# A fixture password written as ${NAME} is read from the environment.
+ENV_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
 def load_fixture():
     with open(FIXTURE_PATH) as f:
-        return yaml.safe_load(f)
+        fixture = yaml.safe_load(f)
+    resolve_passwords(fixture)
+    return fixture
+
+
+def resolve_passwords(fixture):
+    """Replace each human user's ${NAME} password with the variable's value.
+
+    Done before any call to Zitadel, so a missing variable stops the run
+    before it has created anything. Other passwords are taken as written.
+    """
+    for user_def in fixture.get("human_users", []):
+        if user_def.get("existing"):
+            continue  # its password is Zitadel's own, never sent
+        password = user_def.get("password")
+        if not isinstance(password, str):
+            continue
+        ref = ENV_REFERENCE.fullmatch(password)
+        if not ref:
+            continue
+        name = ref.group(1)
+        value = os.environ.get(name)
+        if not value:
+            raise RuntimeError(
+                f"Password for user {user_def.get('username')!r} is ${{{name}}}, "
+                f"but {name} is not set or is empty"
+            )
+        user_def["password"] = value
+
+
+def zitadel_headers():
+    """The Host header to send, when Zitadel's external domain isn't the host called."""
+    if ZITADEL_EXTERNALDOMAIN and ZITADEL_EXTERNALDOMAIN != urlsplit(ZITADEL_DOMAIN).hostname:
+        return {"Host": ZITADEL_EXTERNALDOMAIN}
+    return {}
+
+
+def zitadel_client(transport=None):
+    """A client for every call to Zitadel, discovery and token included."""
+    return httpx.Client(
+        base_url=ZITADEL_DOMAIN, headers=zitadel_headers(), timeout=30.0, transport=transport,
+    )
 
 
 def wait_for_machine_key(path, timeout=120):
@@ -82,12 +134,19 @@ def wait_for_machine_key(path, timeout=120):
     raise RuntimeError(f"Machine key not found at {path} after {timeout}s")
 
 
-def get_issuer_url():
+def get_issuer_url(client):
     for _ in range(30):
         try:
-            resp = httpx.get(f"{ZITADEL_DOMAIN}/.well-known/openid-configuration", timeout=5)
+            resp = client.get("/.well-known/openid-configuration", timeout=5)
             resp.raise_for_status()
             return resp.json()["issuer"]
+        except httpx.HTTPStatusError as e:
+            if e.response.is_client_error:  # Zitadel answered; retrying won't help
+                raise RuntimeError(
+                    f"OIDC discovery answered {e.response.status_code}: {e.response.text[:200]} "
+                    "(is ZITADEL_EXTERNALDOMAIN Zitadel's external domain?)"
+                ) from e
+            time.sleep(2)
         except Exception:
             time.sleep(2)
     raise RuntimeError("Could not reach Zitadel OIDC discovery endpoint")
@@ -111,10 +170,10 @@ def create_jwt_assertion(key_data, issuer_url):
     return jwt.encode(payload, private_key, algorithm="RS256", headers={"kid": key_id})
 
 
-def get_access_token(key_data, issuer_url):
+def get_access_token(client, key_data, issuer_url):
     assertion = create_jwt_assertion(key_data, issuer_url)
-    resp = httpx.post(
-        f"{ZITADEL_DOMAIN}/oauth/v2/token",
+    resp = client.post(
+        "/oauth/v2/token",
         data={
             "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
             "assertion": assertion,
@@ -127,8 +186,7 @@ def get_access_token(key_data, issuer_url):
 
 
 def api(client, method, path, **kwargs):
-    url = f"{ZITADEL_DOMAIN}{path}"
-    resp = getattr(client, method)(url, **kwargs)
+    resp = getattr(client, method)(path, **kwargs)
     if not resp.is_success:
         print(f"  ERROR: {method.upper()} {path} → {resp.status_code}")
         print(f"  {resp.text[:500]}")
@@ -143,25 +201,35 @@ def set_collections_metadata(client, user_id, collections):
         json={"value": encoded})
 
 
-def main():
+def main(transport=None):
+    """Provision the fixture. `transport` replaces the network, for tests."""
     print(f"Loading fixture from {FIXTURE_PATH} ...")
     fixture = load_fixture()
+    apps = fixture.get("apps") or {}
+    if "api" not in apps:
+        raise RuntimeError("The fixture has no apps.api: the API app is the tokens' audience")
+    for app_name, app_cfg in apps.items():
+        if not isinstance(app_cfg, dict) or not app_cfg.get("name"):
+            raise RuntimeError(f"The fixture's apps.{app_name} needs a name")
 
     print(f"Waiting for machine key at {MACHINE_KEY_PATH} ...")
     key_data = wait_for_machine_key(MACHINE_KEY_PATH)
     print(f"  Loaded key for user {key_data['userId']}")
 
-    print("Fetching OIDC issuer URL ...")
-    issuer_url = get_issuer_url()
-    print(f"  Issuer: {issuer_url}")
+    with zitadel_client(transport) as client:
+        if "Host" in client.headers:
+            print(f"Calling {ZITADEL_DOMAIN} as {client.headers['Host']}")
 
-    print("Obtaining access token ...")
-    token = get_access_token(key_data, issuer_url)
-    print("  OK")
+        print("Fetching OIDC issuer URL ...")
+        issuer_url = get_issuer_url(client)
+        print(f"  Issuer: {issuer_url}")
 
-    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        print("Obtaining access token ...")
+        token = get_access_token(client, key_data, issuer_url)
+        print("  OK")
 
-    with httpx.Client(headers=headers, timeout=30.0) as client:
+        client.headers["Authorization"] = f"Bearer {token}"
+        client.headers["Content-Type"] = "application/json"
 
         # ── Project ───────────────────────────────────────────────────────────
         proj_cfg = fixture["project"]
@@ -187,34 +255,39 @@ def main():
             print(f"  {role['key']}")
 
         # ── OIDC application: spa ─────────────────────────────────────────────
-        spa_cfg = fixture["apps"]["spa"]
-        print(f"Creating OIDC app '{spa_cfg['name']}' ...")
-        spa_app = api(client, "post", f"/management/v1/projects/{project_id}/apps/oidc", json={
-            "name": spa_cfg["name"],
-            "redirectUris": spa_cfg["redirectUris"],
-            "responseTypes": ["OIDC_RESPONSE_TYPE_CODE"],
-            "grantTypes": [
-                "OIDC_GRANT_TYPE_AUTHORIZATION_CODE",
-                "OIDC_GRANT_TYPE_REFRESH_TOKEN",
-            ],
-            "appType": "OIDC_APP_TYPE_USER_AGENT",
-            "authMethodType": "OIDC_AUTH_METHOD_TYPE_NONE",
-            "postLogoutRedirectUris": spa_cfg["postLogoutRedirectUris"],
-            "version": "OIDC_VERSION_1_0",
-            "devMode": True,
-            "accessTokenType": "OIDC_TOKEN_TYPE_JWT",
-            "accessTokenRoleAssertion": True,
-            "idTokenRoleAssertion": True,
-            "idTokenUserinfoAssertion": True,
-            "clockSkew": "0s",
-            "additionalOrigins": [],
-            "skipNativeAppSuccessPage": False,
-        })
-        spa_client_id = spa_app["clientId"]
-        print(f"  client_id={spa_client_id}")
+        # Each app is created only if the fixture names it; api is required.
+        spa_client_id = cli_client_id = None
+        if "spa" in apps:
+            spa_cfg = apps["spa"]
+            print(f"Creating OIDC app '{spa_cfg['name']}' ...")
+            spa_app = api(client, "post", f"/management/v1/projects/{project_id}/apps/oidc", json={
+                "name": spa_cfg["name"],
+                "redirectUris": spa_cfg["redirectUris"],
+                "responseTypes": ["OIDC_RESPONSE_TYPE_CODE"],
+                "grantTypes": [
+                    "OIDC_GRANT_TYPE_AUTHORIZATION_CODE",
+                    "OIDC_GRANT_TYPE_REFRESH_TOKEN",
+                ],
+                "appType": "OIDC_APP_TYPE_USER_AGENT",
+                "authMethodType": "OIDC_AUTH_METHOD_TYPE_NONE",
+                "postLogoutRedirectUris": spa_cfg["postLogoutRedirectUris"],
+                "version": "OIDC_VERSION_1_0",
+                # Dev mode allows http:// redirect URIs; a public instance
+                # turns it off in its fixture.
+                "devMode": spa_cfg.get("devMode", True),
+                "accessTokenType": "OIDC_TOKEN_TYPE_JWT",
+                "accessTokenRoleAssertion": True,
+                "idTokenRoleAssertion": True,
+                "idTokenUserinfoAssertion": True,
+                "clockSkew": "0s",
+                "additionalOrigins": [],
+                "skipNativeAppSuccessPage": False,
+            })
+            spa_client_id = spa_app["clientId"]
+            print(f"  client_id={spa_client_id}")
 
         # ── API application (audience target) ─────────────────────────────────
-        api_cfg = fixture["apps"]["api"]
+        api_cfg = apps["api"]
         print(f"Creating API app '{api_cfg['name']}' ...")
         api_app = api(client, "post", f"/management/v1/projects/{project_id}/apps/api", json={
             "name": api_cfg["name"],
@@ -229,26 +302,27 @@ def main():
         # for the token (RFC 8628). No client secret, since one handed out with
         # the client would be no secret. A Native app without the Device Code
         # grant gets unauthorized_client.
-        cli_cfg = fixture["apps"]["cli"]
-        print(f"Creating OIDC app '{cli_cfg['name']}' ...")
-        cli_app = api(client, "post", f"/management/v1/projects/{project_id}/apps/oidc", json={
-            "name": cli_cfg["name"],
-            "redirectUris": [],
-            "grantTypes": [
-                "OIDC_GRANT_TYPE_DEVICE_CODE",
-                "OIDC_GRANT_TYPE_REFRESH_TOKEN",
-            ],
-            "appType": "OIDC_APP_TYPE_NATIVE",
-            "authMethodType": "OIDC_AUTH_METHOD_TYPE_NONE",
-            "version": "OIDC_VERSION_1_0",
-            "accessTokenType": "OIDC_TOKEN_TYPE_JWT",
-            "accessTokenRoleAssertion": True,
-            "idTokenRoleAssertion": True,
-            "idTokenUserinfoAssertion": True,
-            "clockSkew": "0s",
-        })
-        cli_client_id = cli_app["clientId"]
-        print(f"  client_id={cli_client_id}")
+        if "cli" in apps:
+            cli_cfg = apps["cli"]
+            print(f"Creating OIDC app '{cli_cfg['name']}' ...")
+            cli_app = api(client, "post", f"/management/v1/projects/{project_id}/apps/oidc", json={
+                "name": cli_cfg["name"],
+                "redirectUris": [],
+                "grantTypes": [
+                    "OIDC_GRANT_TYPE_DEVICE_CODE",
+                    "OIDC_GRANT_TYPE_REFRESH_TOKEN",
+                ],
+                "appType": "OIDC_APP_TYPE_NATIVE",
+                "authMethodType": "OIDC_AUTH_METHOD_TYPE_NONE",
+                "version": "OIDC_VERSION_1_0",
+                "accessTokenType": "OIDC_TOKEN_TYPE_JWT",
+                "accessTokenRoleAssertion": True,
+                "idTokenRoleAssertion": True,
+                "idTokenUserinfoAssertion": True,
+                "clockSkew": "0s",
+            })
+            cli_client_id = cli_app["clientId"]
+            print(f"  client_id={cli_client_id}")
 
         # ── Action: inject collections, preferred_username, idtyp ─────────────
         print("Creating 'preAccessTokenCreation' action ...")
@@ -392,10 +466,12 @@ def main():
             "ZITADEL_BACKUP_SERVICE_CLIENT_SECRET": machine_client_secret or "",
             # The api's and spa's settings for this Zitadel, read by their
             # containers at start, so nothing need be exported in the shell.
-            "OIDC_VALID_AUDIENCES": f"{spa_client_id},{api_app_client_id},{project_id}",
+            "OIDC_VALID_AUDIENCES": ",".join(
+                c for c in (spa_client_id, api_app_client_id, project_id) if c
+            ),
             "OIDC_CLIENT_ID": spa_client_id,
             "OIDC_ISSUER_URL": issuer_url,
-            "OIDC_AUTHORITY": issuer_url,
+            "OIDC_AUTHORITY": issuer_url if spa_client_id else None,
             # Zitadel answers only requests whose Host header is its external
             # domain, the issuer's host.
             "OIDC_ISSUER_HOST": urlsplit(issuer_url).netloc,
@@ -403,7 +479,8 @@ def main():
         env_file = os.path.join(BOOTSTRAP_DIR, "generated.env")
         with open(env_file, "w") as f:
             for k, v in generated.items():
-                f.write(f"{k}={v}\n")
+                if v is not None:  # an app the fixture doesn't name
+                    f.write(f"{k}={v}\n")
         os.chmod(env_file, 0o644)
 
         print("\n=== Provisioning complete ===")
