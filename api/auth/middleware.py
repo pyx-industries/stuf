@@ -3,6 +3,7 @@ import logging
 import os
 import time
 from typing import Optional, Union
+from urllib.parse import urlsplit
 
 import requests
 from domain.models import ServiceAccount, User
@@ -22,6 +23,8 @@ OIDC_ISSUER_URL = os.environ.get(
 # URL visible to clients (OIDC_ISSUER_URL) differs from the URL reachable by the
 # API process (e.g. split-horizon Docker networking).
 # Defaults to OIDC_ISSUER_URL when not set.
+# It must reach Zitadel directly (its plain-HTTP port), not through a proxy that
+# rewrites X-Forwarded-Proto or Forwarded: see _oidc_get.
 _OIDC_BASE_URL = os.environ.get("OIDC_BASE_URL", OIDC_ISSUER_URL)
 
 OIDC_VALID_AUDIENCES = set(
@@ -55,6 +58,16 @@ def _oidc_get(url: str) -> requests.Response:
     """GET an OIDC URL, routing through _OIDC_BASE_URL and spoofing Host when needed."""
     target = _rebase_url(url)
     headers = {"Host": _issuer_host} if _issuer_host else {}
+    if (
+        _OIDC_BASE_URL != OIDC_ISSUER_URL
+        and OIDC_ISSUER_URL.startswith("https://")
+        and urlsplit(_OIDC_BASE_URL).scheme == "http"
+    ):
+        # Zitadel builds the URLs it returns (jwks_uri) from the request's scheme
+        # or forwarding headers; this call goes over plain HTTP, past the proxy
+        # that terminates TLS, so say the public address is https. Not sent when
+        # OIDC_BASE_URL is itself https.
+        headers["X-Forwarded-Proto"] = "https"
     resp = requests.get(target, timeout=10, headers=headers)
     resp.raise_for_status()
     return resp

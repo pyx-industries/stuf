@@ -54,6 +54,7 @@ def run(tmp_path, monkeypatch):
     monkeypatch.setattr(provision, "BOOTSTRAP_DIR", str(bootstrap))
     monkeypatch.setattr(provision, "ZITADEL_DOMAIN", "http://localhost:8080")
     monkeypatch.setattr(provision, "ZITADEL_EXTERNALDOMAIN", "")
+    monkeypatch.setattr(provision, "ZITADEL_EXTERNALSECURE", "false")
     monkeypatch.setattr(provision.time, "sleep", lambda seconds: None)
 
     def run_provision(zitadel, fixture, **settings):

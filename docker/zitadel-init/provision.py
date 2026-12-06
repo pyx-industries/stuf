@@ -8,6 +8,16 @@ ZITADEL_DOMAIN is the URL the script calls Zitadel on. When Zitadel's external
 domain differs from that URL's host (a Zitadel behind a reverse proxy, called
 on the host's loopback), ZITADEL_EXTERNALDOMAIN names it, and every call sends
 it as the Host header, since Zitadel answers only requests for that domain.
+ZITADEL_EXTERNALSECURE says whether Zitadel's public address is https; its
+default here is false, because the local stacks are http end to end. (Zitadel's
+own default for its setting is true, so behind a TLS-terminating proxy set this
+to true explicitly, even where Zitadel's own variable is left unset. A wrong
+false fails closed: the API rejects every token, it accepts no bad one.)
+Zitadel builds its issuer from the request it receives, so when it is true and ZITADEL_DOMAIN is an http:// URL (Zitadel's
+plain-HTTP port, past the proxy that terminates TLS), every call also sends
+X-Forwarded-Proto: https, and the issuer comes back as the public https one.
+ZITADEL_DOMAIN should reach Zitadel directly: a proxy in between may rewrite
+that header.
 
 Writes /bootstrap/login-token (PAT for zitadel-login) and
 /bootstrap/generated.env: the generated client IDs, and the OIDC_* settings
@@ -38,6 +48,30 @@ from cryptography.hazmat.backends import default_backend
 
 ZITADEL_DOMAIN = os.environ.get("ZITADEL_DOMAIN", "http://localhost:8080")
 ZITADEL_EXTERNALDOMAIN = os.environ.get("ZITADEL_EXTERNALDOMAIN", "")
+
+
+# Read, and parsed by external_secure(), when it is used, so a bad value is
+# reported by main() as a FATAL line rather than as a traceback on import.
+ZITADEL_EXTERNALSECURE = os.environ.get("ZITADEL_EXTERNALSECURE", "")
+
+
+def parse_bool(name, value):
+    """Read a boolean as Zitadel does its own settings: the twelve values of Go's
+    strconv.ParseBool, exactly. An empty value is unset, and so false (Zitadel
+    ignores an empty variable)."""
+    if value == "":
+        return False
+    if value in ("1", "t", "T", "TRUE", "true", "True"):
+        return True
+    if value in ("0", "f", "F", "FALSE", "false", "False"):
+        return False
+    raise RuntimeError(f"{name} must be true or false, not {value!r}")
+
+
+def external_secure():
+    return parse_bool("ZITADEL_EXTERNALSECURE", ZITADEL_EXTERNALSECURE)
+
+
 MACHINE_KEY_PATH = os.environ.get("MACHINE_KEY_PATH", "/bootstrap/zitadel-admin-sa.json")
 BOOTSTRAP_DIR = os.environ.get("BOOTSTRAP_DIR", "/bootstrap")
 FIXTURE_PATH = os.environ.get("FIXTURE_PATH", "/fixtures/dev/instance.yaml")
@@ -157,10 +191,16 @@ def resolve_passwords(fixture):
 
 
 def zitadel_headers():
-    """The Host header to send, when Zitadel's external domain isn't the host called."""
-    if ZITADEL_EXTERNALDOMAIN and ZITADEL_EXTERNALDOMAIN != urlsplit(ZITADEL_DOMAIN).hostname:
-        return {"Host": ZITADEL_EXTERNALDOMAIN}
-    return {}
+    """The Host header to send, when Zitadel's external domain isn't the host called,
+    and X-Forwarded-Proto when Zitadel's public address is https but it is called
+    over http (Zitadel takes the issuer's scheme from that header)."""
+    headers = {}
+    split = urlsplit(ZITADEL_DOMAIN)
+    if ZITADEL_EXTERNALDOMAIN and ZITADEL_EXTERNALDOMAIN != split.hostname:
+        headers["Host"] = ZITADEL_EXTERNALDOMAIN
+    if external_secure() and split.scheme == "http":
+        headers["X-Forwarded-Proto"] = "https"
+    return headers
 
 
 def zitadel_client(transport=None):
@@ -392,6 +432,22 @@ def main(transport=None):
         print("Fetching OIDC issuer URL ...")
         issuer_url = get_issuer_url(client)
         print(f"  Issuer: {issuer_url}")
+        if external_secure() and urlsplit(issuer_url).scheme != "https":
+            if "X-Forwarded-Proto" in client.headers:
+                hint = (
+                    "X-Forwarded-Proto: https was sent, so something between this script "
+                    "and Zitadel probably overrode it (a proxy setting X-Forwarded-Proto "
+                    "or Forwarded): ZITADEL_DOMAIN should reach Zitadel directly"
+                )
+            else:
+                hint = (
+                    "ZITADEL_DOMAIN should be the http:// URL of Zitadel's plain-HTTP "
+                    "port, so that X-Forwarded-Proto is sent"
+                )
+            raise RuntimeError(
+                f"ZITADEL_EXTERNALSECURE is true but Zitadel's issuer is {issuer_url}; "
+                f"writing it would make the API reject every token ({hint})"
+            )
 
         print("Obtaining access token ...")
         token = get_access_token(client, key_data, issuer_url)
