@@ -99,7 +99,8 @@ def test_host_header_only_when_external_domain_differs(
     monkeypatch.setattr(provision, "ZITADEL_DOMAIN", domain)
     monkeypatch.setattr(provision, "ZITADEL_EXTERNALDOMAIN", external)
     monkeypatch.setattr(provision, "ZITADEL_EXTERNALSECURE", secure)
-    if secure and headers:
+    if secure and domain.startswith("http://"):
+        # Sent whether or not the Host header is needed.
         headers = {**headers, "X-Forwarded-Proto": "https"}
 
     assert provision.zitadel_headers() == headers
@@ -142,14 +143,50 @@ def test_rerun_with_external_secure_corrects_the_issuer(run, dev_fixture):
     assert env["OIDC_ISSUER_URL"] == env["OIDC_AUTHORITY"] == "https://auth.example.com"
 
 
-def test_external_secure_refuses_an_http_issuer(run, dev_fixture):
-    # Called on its own host, so no header is sent and Zitadel answers http.
-    zitadel = FakeZitadel(behind_tls_proxy=True)
+def test_external_secure_refuses_an_http_issuer_after_sending_the_header(
+    run, dev_fixture, tmp_path
+):
+    # A Zitadel answering http whatever it is sent: a proxy overrode the header.
+    zitadel = FakeZitadel()
 
-    with pytest.raises(RuntimeError, match="EXTERNALSECURE.*http://localhost"):
+    with pytest.raises(RuntimeError, match="EXTERNALSECURE.*http://localhost.*overrode"):
         run(zitadel, dev_fixture, ZITADEL_EXTERNALSECURE=True)
 
+    assert {r.headers["x-forwarded-proto"] for r in zitadel.requests} == {"https"}
     assert zitadel.projects == []
+    assert not (tmp_path / "bootstrap" / "generated.env").exists()
+    assert not (tmp_path / "bootstrap" / "login-token").exists()
+
+
+def test_external_secure_refusal_without_the_header_hints_at_the_url(
+    run, dev_fixture
+):
+    zitadel = FakeZitadel()
+
+    with pytest.raises(RuntimeError, match="EXTERNALSECURE.*http://localhost.*http:// URL"):
+        run(
+            zitadel,
+            dev_fixture,
+            ZITADEL_DOMAIN="https://localhost:8080",
+            ZITADEL_EXTERNALSECURE=True,
+        )
+
+    assert all("x-forwarded-proto" not in r.headers for r in zitadel.requests)
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [(v, True) for v in ("1", "t", "T", "TRUE", "true", "True")]
+    + [(v, False) for v in ("0", "f", "F", "FALSE", "false", "False")],
+)
+def test_external_secure_reads_booleans_as_zitadel_does(value, expected):
+    assert provision.parse_bool("ZITADEL_EXTERNALSECURE", value) is expected
+
+
+@pytest.mark.parametrize("value", ["", "yes", "on", "tru"])
+def test_external_secure_refuses_what_is_not_a_boolean(value):
+    with pytest.raises(RuntimeError, match="ZITADEL_EXTERNALSECURE must be true or false"):
+        provision.parse_bool("ZITADEL_EXTERNALSECURE", value)
 
 
 # ── Passwords from the environment ────────────────────────────────────────────

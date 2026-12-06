@@ -10,9 +10,11 @@ on the host's loopback), ZITADEL_EXTERNALDOMAIN names it, and every call sends
 it as the Host header, since Zitadel answers only requests for that domain.
 ZITADEL_EXTERNALSECURE (Zitadel's own setting, default false) says whether
 Zitadel's public address is https. Zitadel builds its issuer from the request
-it receives, so when it is true and the call is made to another host (over
-plain HTTP, past the proxy that terminates TLS), every call also sends
+it receives, so when it is true and ZITADEL_DOMAIN is an http:// URL (Zitadel's
+plain-HTTP port, past the proxy that terminates TLS), every call also sends
 X-Forwarded-Proto: https, and the issuer comes back as the public https one.
+ZITADEL_DOMAIN should reach Zitadel directly: a proxy in between may rewrite
+that header.
 
 Writes /bootstrap/login-token (PAT for zitadel-login) and
 /bootstrap/generated.env: the generated client IDs, and the OIDC_* settings
@@ -43,7 +45,21 @@ from cryptography.hazmat.backends import default_backend
 
 ZITADEL_DOMAIN = os.environ.get("ZITADEL_DOMAIN", "http://localhost:8080")
 ZITADEL_EXTERNALDOMAIN = os.environ.get("ZITADEL_EXTERNALDOMAIN", "")
-ZITADEL_EXTERNALSECURE = os.environ.get("ZITADEL_EXTERNALSECURE", "false").strip().lower() == "true"
+
+
+def parse_bool(name, value):
+    """Read a boolean as Zitadel does its own settings (Go's strconv.ParseBool)."""
+    lowered = value.strip().lower()
+    if lowered in ("1", "t", "true"):
+        return True
+    if lowered in ("0", "f", "false"):
+        return False
+    raise RuntimeError(f"{name} must be true or false, not {value!r}")
+
+
+ZITADEL_EXTERNALSECURE = parse_bool(
+    "ZITADEL_EXTERNALSECURE", os.environ.get("ZITADEL_EXTERNALSECURE", "false")
+)
 MACHINE_KEY_PATH = os.environ.get("MACHINE_KEY_PATH", "/bootstrap/zitadel-admin-sa.json")
 BOOTSTRAP_DIR = os.environ.get("BOOTSTRAP_DIR", "/bootstrap")
 FIXTURE_PATH = os.environ.get("FIXTURE_PATH", "/fixtures/dev/instance.yaml")
@@ -164,13 +180,15 @@ def resolve_passwords(fixture):
 
 def zitadel_headers():
     """The Host header to send, when Zitadel's external domain isn't the host called,
-    and with it X-Forwarded-Proto when Zitadel's public address is https."""
-    if ZITADEL_EXTERNALDOMAIN and ZITADEL_EXTERNALDOMAIN != urlsplit(ZITADEL_DOMAIN).hostname:
-        headers = {"Host": ZITADEL_EXTERNALDOMAIN}
-        if ZITADEL_EXTERNALSECURE:
-            headers["X-Forwarded-Proto"] = "https"
-        return headers
-    return {}
+    and X-Forwarded-Proto when Zitadel's public address is https but it is called
+    over http (Zitadel takes the issuer's scheme from that header)."""
+    headers = {}
+    split = urlsplit(ZITADEL_DOMAIN)
+    if ZITADEL_EXTERNALDOMAIN and ZITADEL_EXTERNALDOMAIN != split.hostname:
+        headers["Host"] = ZITADEL_EXTERNALDOMAIN
+    if ZITADEL_EXTERNALSECURE and split.scheme == "http":
+        headers["X-Forwarded-Proto"] = "https"
+    return headers
 
 
 def zitadel_client(transport=None):
@@ -403,10 +421,20 @@ def main(transport=None):
         issuer_url = get_issuer_url(client)
         print(f"  Issuer: {issuer_url}")
         if ZITADEL_EXTERNALSECURE and urlsplit(issuer_url).scheme != "https":
+            if "X-Forwarded-Proto" in client.headers:
+                hint = (
+                    "X-Forwarded-Proto: https was sent, so something between this script "
+                    "and Zitadel probably overrode it (a proxy setting X-Forwarded-Proto "
+                    "or Forwarded): ZITADEL_DOMAIN should reach Zitadel directly"
+                )
+            else:
+                hint = (
+                    "is ZITADEL_EXTERNALDOMAIN set, and is ZITADEL_DOMAIN an http:// URL "
+                    "for Zitadel's plain-HTTP port?"
+                )
             raise RuntimeError(
                 f"ZITADEL_EXTERNALSECURE is true but Zitadel's issuer is {issuer_url}; "
-                "writing it would make the API reject every token "
-                "(is ZITADEL_EXTERNALDOMAIN set, and ZITADEL_DOMAIN not Zitadel's public address?)"
+                f"writing it would make the API reject every token ({hint})"
             )
 
         print("Obtaining access token ...")

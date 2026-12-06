@@ -34,6 +34,8 @@ class FakeZitadel:
     """
 
     def __init__(self, external_domain="localhost", issuer=None, behind_tls_proxy=False):
+        if issuer and behind_tls_proxy:
+            raise ValueError("behind_tls_proxy builds the issuer; don't give one")
         self.external_domain = external_domain
         self.behind_tls_proxy = behind_tls_proxy
         self.reported_issuer = None

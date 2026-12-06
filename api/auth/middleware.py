@@ -55,6 +55,10 @@ def _oidc_get(url: str) -> requests.Response:
     """GET an OIDC URL, routing through _OIDC_BASE_URL and spoofing Host when needed."""
     target = _rebase_url(url)
     headers = {"Host": _issuer_host} if _issuer_host else {}
+    if _OIDC_BASE_URL != OIDC_ISSUER_URL and OIDC_ISSUER_URL.startswith("https://"):
+        # Zitadel builds the URLs it returns (jwks_uri) from the request's scheme;
+        # this call is made over plain HTTP, past the proxy that terminates TLS.
+        headers["X-Forwarded-Proto"] = "https"
     resp = requests.get(target, timeout=10, headers=headers)
     resp.raise_for_status()
     return resp
