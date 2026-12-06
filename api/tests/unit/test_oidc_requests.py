@@ -6,6 +6,8 @@ import pytest
 
 from api.auth import middleware
 
+pytestmark = pytest.mark.unit
+
 
 class FakeProvider:
     """Answers discovery with a jwks_uri on the scheme the request implies, as
@@ -33,6 +35,7 @@ class FakeProvider:
 def provider(monkeypatch):
     monkeypatch.setattr(middleware, "_issuer_host", "auth.example.com")
     monkeypatch.setattr(middleware, "_discovery_doc", None)
+    monkeypatch.setattr(middleware, "_jwks_cache", {"keys": [], "fetched_at": 0.0})
     monkeypatch.setattr(middleware, "_OIDC_BASE_URL", "http://zitadel:8080")
     fake = FakeProvider()
     with patch.object(middleware.requests, "get", fake.get):
@@ -65,6 +68,17 @@ def test_http_issuer_sends_no_forwarded_proto(provider, monkeypatch):
 def test_https_issuer_called_directly_sends_no_forwarded_proto(provider, monkeypatch):
     monkeypatch.setattr(middleware, "OIDC_ISSUER_URL", "https://auth.example.com")
     monkeypatch.setattr(middleware, "_OIDC_BASE_URL", "https://auth.example.com")
+
+    middleware._oidc_get("https://auth.example.com/oauth/v2/keys")
+
+    assert "X-Forwarded-Proto" not in provider.calls[0][1]
+
+
+def test_https_base_url_different_from_issuer_sends_no_forwarded_proto(
+    provider, monkeypatch
+):
+    monkeypatch.setattr(middleware, "OIDC_ISSUER_URL", "https://auth.example.com")
+    monkeypatch.setattr(middleware, "_OIDC_BASE_URL", "https://zitadel.internal")
 
     middleware._oidc_get("https://auth.example.com/oauth/v2/keys")
 

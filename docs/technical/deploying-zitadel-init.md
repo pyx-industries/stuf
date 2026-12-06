@@ -46,11 +46,19 @@ zitadel-init:
 |---|---|---|
 | `ZITADEL_DOMAIN` | `http://localhost:8080` | The URL the script calls Zitadel on. |
 | `ZITADEL_EXTERNALDOMAIN` | (unset) | Zitadel's external domain, when it isn't `ZITADEL_DOMAIN`'s host. Zitadel answers only requests for its external domain, so the script then sends this as the Host header on every call. Set it to the same value as Zitadel's own `ZITADEL_EXTERNALDOMAIN`. |
-| `ZITADEL_EXTERNALSECURE` | `false` | Whether Zitadel's public address is `https`: set it to the same value as Zitadel's own `ZITADEL_EXTERNALSECURE`, `true` behind a reverse proxy that terminates TLS. Zitadel builds its issuer from the request it receives, and the script calls it over plain HTTP, so without this the issuer is recorded as `http://<external domain>` while tokens carry `https://`, and the API rejects every one. Read as Zitadel reads its own (`1`, `t`, `true` and `0`, `f`, `false`, in any case; anything else is an error). When `true` and `ZITADEL_DOMAIN` is an `http://` URL, the script sends `X-Forwarded-Proto: https` on every call, and stops, writing nothing, if the issuer still isn't `https`. Point `ZITADEL_DOMAIN` at Zitadel's plain-HTTP port directly, not through the TLS proxy: a proxy may rewrite that header (nginx's usual `X-Forwarded-Proto $scheme` would set it back to `http`). To fix a deployment that recorded the wrong issuer, set it and re-run the script: it rewrites `generated.env`, and the `api` and `spa` containers then need restarting to read it. |
+| `ZITADEL_EXTERNALSECURE` | `false` | Whether Zitadel's public address is `https`. The default here is `false` because the local stacks are http end to end; Zitadel's own default for its `ZITADEL_EXTERNALSECURE` is `true`. Behind a reverse proxy that terminates TLS, set this to `true` explicitly, even where Zitadel's own variable is left unset (and so `true`): a composition must pass it to zitadel-init itself, not only to Zitadel. Zitadel builds its issuer from the request it receives, and the script calls it over plain HTTP, so without this the issuer is recorded as `http://<external domain>` while tokens carry `https://`. A wrong `false` fails closed: the API rejects every token, it doesn't accept bad ones. Read as Zitadel reads its own, Go's `ParseBool` values exactly (`1`, `t`, `T`, `TRUE`, `true`, `True` and `0`, `f`, `F`, `FALSE`, `false`, `False`; any other case, such as `tRuE`, is an error); empty is treated as unset, so `false`. When `true` and `ZITADEL_DOMAIN` is an `http://` URL, the script sends `X-Forwarded-Proto: https` on every call, and stops, writing nothing, if the issuer still isn't `https`. Point `ZITADEL_DOMAIN` at Zitadel's plain-HTTP port directly, not through the TLS proxy: a proxy may rewrite that header (nginx's usual `X-Forwarded-Proto $scheme` would set it back to `http`). To fix a deployment that recorded the wrong issuer, set it and re-run the script: it rewrites `generated.env`, and the `api` and `spa` containers then need restarting to read it. |
 | `MACHINE_KEY_PATH` | `/bootstrap/zitadel-admin-sa.json` | The JSON key of the machine user the script signs in as. |
 | `BOOTSTRAP_DIR` | `/bootstrap` | Where it writes `generated.env` and `login-token`, and reads them back on a re-run. |
 | `FIXTURE_PATH` | `/fixtures/dev/instance.yaml` | The fixture. |
 | Any `NAME` a fixture password names as `${NAME}` | | That user's password. |
+
+### The API's own calls
+
+The API fetches Zitadel's discovery document and keys on `OIDC_BASE_URL` when
+that differs from `OIDC_ISSUER_URL`. When the issuer is `https` and
+`OIDC_BASE_URL` is `http`, it sends `X-Forwarded-Proto: https` for the same
+reason as the script. `OIDC_BASE_URL` must reach Zitadel directly (its plain-HTTP
+port), not through a proxy that rewrites `X-Forwarded-Proto` or `Forwarded`.
 
 ### The machine key
 
