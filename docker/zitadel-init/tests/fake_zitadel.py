@@ -23,15 +23,23 @@ class FakeZitadel:
     exists answers 409, an update or trigger that changes nothing answers
     400, metadata is replaced per key, and searches filter as asked.
 
+    With `behind_tls_proxy`, it builds its issuer from the request, as Zitadel
+    does: `https://` when the request says `X-Forwarded-Proto: https` (as its
+    public address, behind a proxy that terminates TLS, would), else `http://`.
+
     `unavailable` holds tests of a request (functions of it): the first
     request each matches is answered 503, as a proxy might, and
     `stale_action_state` a state for the Actions search to report in place
     of the real one, as Zitadel's lagging search projection might.
     """
 
-    def __init__(self, external_domain="localhost", issuer=None):
+    def __init__(self, external_domain="localhost", issuer=None, behind_tls_proxy=False):
         self.external_domain = external_domain
+        self.behind_tls_proxy = behind_tls_proxy
+        self.reported_issuer = None
         self.issuer = issuer or f"http://{external_domain}:8080"
+        if behind_tls_proxy:
+            self.issuer = f"https://{external_domain}"
         self.transport = httpx.MockTransport(self.handle)
         self.requests = []
         self._ids = itertools.count(100000)
@@ -97,6 +105,7 @@ class FakeZitadel:
 
     def handle(self, request):
         self.requests.append(request)
+        self.request = request
         host = request.headers.get("host", "").rsplit(":", 1)[0]
         if host != self.external_domain:
             return httpx.Response(404, json={"message": "Instance not found"})
@@ -128,7 +137,13 @@ class FakeZitadel:
         )
 
     def discovery(self, body):
-        return {"issuer": self.issuer}
+        issuer = self.issuer
+        if self.behind_tls_proxy:
+            forwarded = self.request.headers.get("x-forwarded-proto")
+            if forwarded != "https":
+                issuer = f"http://{self.external_domain}"
+        self.reported_issuer = issuer
+        return {"issuer": issuer}
 
     def token(self, body):
         if body.get("grant_type") == "client_credentials":
@@ -165,7 +180,7 @@ class FakeZitadel:
                     "verify_aud": True,
                     "require": ["aud"],
                 },
-                audience=self.issuer,
+                audience=self.reported_issuer or self.issuer,
             )
         except jwt.InvalidTokenError as e:
             return httpx.Response(

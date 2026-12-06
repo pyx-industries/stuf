@@ -27,6 +27,7 @@ zitadel-init:
   environment:
     ZITADEL_DOMAIN: http://localhost:8080
     ZITADEL_EXTERNALDOMAIN: auth.example.com
+    ZITADEL_EXTERNALSECURE: "true"  # when Zitadel's public address is https
     MACHINE_KEY_PATH: /keys/zitadel-admin-sa.json
     FIXTURE_PATH: /fixture/instance.yaml
     STUF_OWNER_PASSWORD: ${STUF_OWNER_PASSWORD}
@@ -45,6 +46,7 @@ zitadel-init:
 |---|---|---|
 | `ZITADEL_DOMAIN` | `http://localhost:8080` | The URL the script calls Zitadel on. |
 | `ZITADEL_EXTERNALDOMAIN` | (unset) | Zitadel's external domain, when it isn't `ZITADEL_DOMAIN`'s host. Zitadel answers only requests for its external domain, so the script then sends this as the Host header on every call. Set it to the same value as Zitadel's own `ZITADEL_EXTERNALDOMAIN`. |
+| `ZITADEL_EXTERNALSECURE` | `false` | Whether Zitadel's public address is `https`: set it to the same value as Zitadel's own `ZITADEL_EXTERNALSECURE`, `true` behind a reverse proxy that terminates TLS. Zitadel builds its issuer from the request it receives, and the script calls it over plain HTTP, so without this the issuer is recorded as `http://<external domain>` while tokens carry `https://`, and the API rejects every one. When `true` (and the call goes to a host other than the external domain) the script sends `X-Forwarded-Proto: https` on every call, and stops, writing nothing, if the issuer still isn't `https`. To fix a deployment that recorded the wrong issuer, set it and re-run the script: it rewrites `generated.env`, and the `api` and `spa` containers then need restarting to read it. |
 | `MACHINE_KEY_PATH` | `/bootstrap/zitadel-admin-sa.json` | The JSON key of the machine user the script signs in as. |
 | `BOOTSTRAP_DIR` | `/bootstrap` | Where it writes `generated.env` and `login-token`, and reads them back on a re-run. |
 | `FIXTURE_PATH` | `/fixtures/dev/instance.yaml` | The fixture. |

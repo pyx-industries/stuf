@@ -92,13 +92,64 @@ def test_without_external_domain_a_proxied_zitadel_refuses(run, dev_fixture):
         ("http://localhost:8080", "auth.example.com", {"Host": "auth.example.com"}),
     ],
 )
+@pytest.mark.parametrize("secure", [False, True])
 def test_host_header_only_when_external_domain_differs(
-    monkeypatch, domain, external, headers
+    monkeypatch, domain, external, headers, secure
 ):
     monkeypatch.setattr(provision, "ZITADEL_DOMAIN", domain)
     monkeypatch.setattr(provision, "ZITADEL_EXTERNALDOMAIN", external)
+    monkeypatch.setattr(provision, "ZITADEL_EXTERNALSECURE", secure)
+    if secure and headers:
+        headers = {**headers, "X-Forwarded-Proto": "https"}
 
     assert provision.zitadel_headers() == headers
+
+
+def test_external_secure_sends_forwarded_proto_and_records_https_issuer(
+    run, dev_fixture
+):
+    zitadel = FakeZitadel(external_domain="auth.example.com", behind_tls_proxy=True)
+
+    env = run(
+        zitadel,
+        dev_fixture,
+        ZITADEL_EXTERNALDOMAIN="auth.example.com",
+        ZITADEL_EXTERNALSECURE=True,
+    )
+
+    assert {r.headers["x-forwarded-proto"] for r in zitadel.requests} == {"https"}
+    assert {r.headers["host"] for r in zitadel.requests} == {"auth.example.com"}
+    assert env["OIDC_ISSUER_URL"] == env["OIDC_AUTHORITY"] == "https://auth.example.com"
+    assert env["OIDC_ISSUER_HOST"] == "auth.example.com"
+
+
+def test_external_secure_unset_changes_nothing(run, dev_fixture):
+    zitadel = FakeZitadel(external_domain="auth.example.com", behind_tls_proxy=True)
+
+    env = run(zitadel, dev_fixture, ZITADEL_EXTERNALDOMAIN="auth.example.com")
+
+    assert all("x-forwarded-proto" not in r.headers for r in zitadel.requests)
+    assert env["OIDC_ISSUER_URL"] == "http://auth.example.com"
+
+
+def test_rerun_with_external_secure_corrects_the_issuer(run, dev_fixture):
+    zitadel = FakeZitadel(external_domain="auth.example.com", behind_tls_proxy=True)
+    settings = {"ZITADEL_EXTERNALDOMAIN": "auth.example.com"}
+    assert run(zitadel, dev_fixture, **settings)["OIDC_ISSUER_URL"].startswith("http://")
+
+    env = run(zitadel, dev_fixture, ZITADEL_EXTERNALSECURE=True, **settings)
+
+    assert env["OIDC_ISSUER_URL"] == env["OIDC_AUTHORITY"] == "https://auth.example.com"
+
+
+def test_external_secure_refuses_an_http_issuer(run, dev_fixture):
+    # Called on its own host, so no header is sent and Zitadel answers http.
+    zitadel = FakeZitadel(behind_tls_proxy=True)
+
+    with pytest.raises(RuntimeError, match="EXTERNALSECURE.*http://localhost"):
+        run(zitadel, dev_fixture, ZITADEL_EXTERNALSECURE=True)
+
+    assert zitadel.projects == []
 
 
 # ── Passwords from the environment ────────────────────────────────────────────

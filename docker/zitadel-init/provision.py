@@ -8,6 +8,11 @@ ZITADEL_DOMAIN is the URL the script calls Zitadel on. When Zitadel's external
 domain differs from that URL's host (a Zitadel behind a reverse proxy, called
 on the host's loopback), ZITADEL_EXTERNALDOMAIN names it, and every call sends
 it as the Host header, since Zitadel answers only requests for that domain.
+ZITADEL_EXTERNALSECURE (Zitadel's own setting, default false) says whether
+Zitadel's public address is https. Zitadel builds its issuer from the request
+it receives, so when it is true and the call is made to another host (over
+plain HTTP, past the proxy that terminates TLS), every call also sends
+X-Forwarded-Proto: https, and the issuer comes back as the public https one.
 
 Writes /bootstrap/login-token (PAT for zitadel-login) and
 /bootstrap/generated.env: the generated client IDs, and the OIDC_* settings
@@ -38,6 +43,7 @@ from cryptography.hazmat.backends import default_backend
 
 ZITADEL_DOMAIN = os.environ.get("ZITADEL_DOMAIN", "http://localhost:8080")
 ZITADEL_EXTERNALDOMAIN = os.environ.get("ZITADEL_EXTERNALDOMAIN", "")
+ZITADEL_EXTERNALSECURE = os.environ.get("ZITADEL_EXTERNALSECURE", "false").strip().lower() == "true"
 MACHINE_KEY_PATH = os.environ.get("MACHINE_KEY_PATH", "/bootstrap/zitadel-admin-sa.json")
 BOOTSTRAP_DIR = os.environ.get("BOOTSTRAP_DIR", "/bootstrap")
 FIXTURE_PATH = os.environ.get("FIXTURE_PATH", "/fixtures/dev/instance.yaml")
@@ -157,9 +163,13 @@ def resolve_passwords(fixture):
 
 
 def zitadel_headers():
-    """The Host header to send, when Zitadel's external domain isn't the host called."""
+    """The Host header to send, when Zitadel's external domain isn't the host called,
+    and with it X-Forwarded-Proto when Zitadel's public address is https."""
     if ZITADEL_EXTERNALDOMAIN and ZITADEL_EXTERNALDOMAIN != urlsplit(ZITADEL_DOMAIN).hostname:
-        return {"Host": ZITADEL_EXTERNALDOMAIN}
+        headers = {"Host": ZITADEL_EXTERNALDOMAIN}
+        if ZITADEL_EXTERNALSECURE:
+            headers["X-Forwarded-Proto"] = "https"
+        return headers
     return {}
 
 
@@ -392,6 +402,12 @@ def main(transport=None):
         print("Fetching OIDC issuer URL ...")
         issuer_url = get_issuer_url(client)
         print(f"  Issuer: {issuer_url}")
+        if ZITADEL_EXTERNALSECURE and urlsplit(issuer_url).scheme != "https":
+            raise RuntimeError(
+                f"ZITADEL_EXTERNALSECURE is true but Zitadel's issuer is {issuer_url}; "
+                "writing it would make the API reject every token "
+                "(is ZITADEL_EXTERNALDOMAIN set, and ZITADEL_DOMAIN not Zitadel's public address?)"
+            )
 
         print("Obtaining access token ...")
         token = get_access_token(client, key_data, issuer_url)
