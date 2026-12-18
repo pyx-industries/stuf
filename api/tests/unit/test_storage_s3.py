@@ -1,11 +1,12 @@
 import io
+from datetime import datetime
 from unittest.mock import patch
 
 import pytest
 from botocore.exceptions import ClientError
 
 from domain.repositories import StorageFileNotFoundError
-from api.domain.services import FileParsingService
+from api.domain.services import FileParsingService, FilePathService
 from api.storage.s3 import S3_BUCKET_NAME, S3Client
 from api.storage.s3_repository import S3StorageRepository
 
@@ -144,7 +145,9 @@ class TestS3Client:
         boto_client.delete_object.assert_called_once()
 
 
-STORED_NAME = "test/alice/20250101-120000-report.pdf"
+SHA = "a" * 64
+OTHER_SHA = "b" * 64
+STORED_NAME = f"test/{SHA}/alice/20250101-120000-report.pdf"
 
 
 @pytest.mark.unit
@@ -155,6 +158,40 @@ class TestStoragePathParsing:
         assert parsed["timestamp"] == "20250101-120000"
         assert parsed["original_filename"] == "report.pdf"
         assert parsed["owner"] == "alice"
+        assert parsed["sha256"] == SHA
+        assert parsed["collection"] == "test"
+
+    def test_parse_keeps_a_filename_with_dashes(self):
+        parsed = FileParsingService.parse_storage_path(
+            f"test/{SHA}/alice/20250101-120000-my-report-v2.pdf"
+        )
+
+        assert parsed["timestamp"] == "20250101-120000"
+        assert parsed["original_filename"] == "my-report-v2.pdf"
+
+    def test_parse_without_a_hash_segment_falls_back(self):
+        parsed = FileParsingService.parse_storage_path(
+            "test/alice/20250101-120000-report.pdf"
+        )
+
+        assert parsed["sha256"] is None
+        assert parsed["owner"] == "unknown"
+
+    def test_generated_path_round_trips(self):
+        path = FilePathService.generate_storage_path(
+            "test", SHA, "alice", "report.pdf", datetime(2025, 1, 1, 12, 0, 0)
+        )
+
+        assert path == STORED_NAME
+        assert path.startswith(FilePathService.get_hash_prefix("test", SHA))
+        assert FileParsingService.parse_storage_path(path)["original_filename"] == (
+            "report.pdf"
+        )
+
+    def test_sha256_of_content(self):
+        assert FilePathService.compute_sha256(b"abc") == (
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        )
 
 
 @pytest.mark.unit
@@ -190,3 +227,87 @@ class TestGetFileInfo:
 
         with pytest.raises(StorageFileNotFoundError):
             self.repository().get_file_info(STORED_NAME)
+
+
+def listing(*keys):
+    return [
+        {
+            "Contents": [
+                {"Key": k, "Size": 1, "LastModified": datetime(2025, 1, 1)}
+                for k in keys
+            ]
+        }
+    ]
+
+
+@pytest.mark.unit
+class TestListFilesByHash:
+    def repository(self):
+        return S3StorageRepository(S3Client(ensure_bucket=False))
+
+    def test_lists_only_the_hash_prefix(self, boto_client):
+        paginate = boto_client.get_paginator.return_value.paginate
+        paginate.return_value = listing(
+            f"test/{SHA}/alice/20250101-120000-a.pdf",
+            f"test/{SHA}/bob/20250102-120000-a-copy.pdf",
+        )
+
+        files = self.repository().list_files_by_hash("test", SHA)
+
+        paginate.assert_called_once_with(Bucket=S3_BUCKET_NAME, Prefix=f"test/{SHA}/")
+        assert [(f.owner, f.original_filename, f.sha256) for f in files] == [
+            ("alice", "a.pdf", SHA),
+            ("bob", "a-copy.pdf", SHA),
+        ]
+
+    def test_no_match_is_empty(self, boto_client):
+        boto_client.get_paginator.return_value.paginate.return_value = [{}]
+
+        assert self.repository().list_files_by_hash("test", OTHER_SHA) == []
+
+    def test_many_files_across_pages(self, boto_client):
+        pages = [
+            listing(*[f"test/{SHA}/u{i}/20250101-120000-f.txt" for i in range(1000)])[
+                0
+            ],
+            listing(*[f"test/{SHA}/v{i}/20250101-120000-f.txt" for i in range(500)])[0],
+        ]
+        boto_client.get_paginator.return_value.paginate.return_value = pages
+
+        assert len(self.repository().list_files_by_hash("test", SHA)) == 1500
+
+    def test_collection_listing_reads_owner_time_and_name_from_the_key(
+        self, boto_client
+    ):
+        paginate = boto_client.get_paginator.return_value.paginate
+        paginate.return_value = listing(
+            f"test/{SHA}/alice/20250101-120000-a.pdf",
+            f"test/{OTHER_SHA}/bob/20250102-130000-b.pdf",
+        )
+
+        files = self.repository().list_files_in_collection("test")
+
+        paginate.assert_called_once_with(Bucket=S3_BUCKET_NAME, Prefix="test/")
+        assert [(f.owner, f.upload_time, f.original_filename) for f in files] == [
+            ("alice", "20250101-120000", "a.pdf"),
+            ("bob", "20250102-130000", "b.pdf"),
+        ]
+
+    def test_two_uploads_of_the_same_content_stay_separate(self, boto_client):
+        boto_client.get_paginator.return_value.paginate.return_value = listing(
+            f"test/{SHA}/alice/20250101-120000-a.pdf",
+            f"test/{SHA}/alice/20250101-120001-a.pdf",
+        )
+
+        files = self.repository().list_files_in_collection("test")
+
+        assert len({f.object_name for f in files}) == 2
+
+    def test_get_file_info_carries_the_hash(self, boto_client):
+        boto_client.head_object.return_value = {
+            "ContentLength": 1,
+            "Metadata": {},
+            "ContentType": "text/plain",
+        }
+
+        assert self.repository().get_file_info(STORED_NAME).sha256 == SHA

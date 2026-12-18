@@ -2,6 +2,8 @@
 # This package defines the core domain objects, services, and interfaces
 
 from .exceptions import (
+    ContentHashMismatchError,
+    InvalidContentHashError,
     DomainError,
     FileDeleteError,
     FileDownloadError,
@@ -32,6 +34,8 @@ __all__ = [
     "InvalidMetadataError",
     "ReservedMetadataError",
     "FileUploadError",
+    "ContentHashMismatchError",
+    "InvalidContentHashError",
     "FileListingError",
     "FileDownloadError",
     "FileDeleteError",

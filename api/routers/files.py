@@ -3,6 +3,8 @@ import logging
 
 from auth.middleware import get_current_principal
 from domain import (
+    ContentHashMismatchError,
+    InvalidContentHashError,
     AuthenticatedPrincipal,
     FileDeleteError,
     FileDownloadError,
@@ -20,6 +22,7 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Query,
     UploadFile,
     status,
 )
@@ -48,6 +51,7 @@ async def upload_file(
     collection: str,
     file: UploadFile = File(...),
     metadata: str = Form("{}"),
+    sha256: str | None = Form(None),
     current_user: AuthenticatedPrincipal = Depends(get_current_principal),
     storage_repo: StorageRepository = Depends(get_storage_repository),
 ):
@@ -57,11 +61,17 @@ async def upload_file(
     - **collection**: The collection to upload to (must have write access)
     - **file**: The file to upload
     - **metadata**: JSON string with additional metadata
+    - **sha256**: SHA-256 of the file's content (hex). It becomes part of the
+      object name, so files can be found by content (`GET /{collection}?sha256=`).
+      stuf checks the content against it before storing anything, and refuses
+      (422) on a mismatch. If absent, stuf computes it.
     """
     try:
         # Use dependency injection
         use_case = UploadFileUseCase(storage_repo)
-        request = UploadFileRequest(collection=collection, metadata=metadata)
+        request = UploadFileRequest(
+            collection=collection, metadata=metadata, sha256=sha256
+        )
 
         # Execute use case - returns domain File object
         # FastAPI UploadFile implements FileUpload protocol
@@ -77,6 +87,14 @@ async def upload_file(
         )
     except InsufficientPermissionsError as e:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
+    except ContentHashMismatchError as e:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e)
+        )
+    except InvalidContentHashError as e:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e)
+        )
     except ReservedMetadataError as e:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e)
@@ -92,6 +110,11 @@ async def upload_file(
 @router.get("/{collection}", response_model=ListFilesResponse)
 async def list_files(
     collection: str,
+    sha256: str | None = Query(
+        None,
+        pattern="^[0-9a-fA-F]{64}$",
+        description="Only the files whose content has this SHA-256 (hex)",
+    ),
     current_user: AuthenticatedPrincipal = Depends(get_current_principal),
     storage_repo: StorageRepository = Depends(get_storage_repository),
 ):
@@ -99,11 +122,15 @@ async def list_files(
     List files in a specific collection
 
     - **collection**: The collection to list files from (must have read access)
+    - **sha256**: Only list the files whose content has this SHA-256; an empty
+      list means the collection holds none
     """
     try:
         # Use dependency injection
         use_case = ListFilesUseCase(storage_repo)
-        request = ListFilesRequest(collection=collection)
+        request = ListFilesRequest(
+            collection=collection, sha256=sha256.lower() if sha256 else None
+        )
 
         # Execute use case - returns list of domain File objects
         domain_files = use_case.execute(request, current_user)

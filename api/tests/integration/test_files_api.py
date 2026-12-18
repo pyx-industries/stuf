@@ -7,6 +7,8 @@ from api.tests.fixtures.test_data import SAMPLE_FILES
 
 logger = logging.getLogger(__name__)
 
+SHA = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
 
 AUTH_FIXTURES = [
     "authenticated_headers",
@@ -112,6 +114,204 @@ class TestFilesAPIIntegration:
         response = integration_client.get("/api/files/test")
 
         assert response.status_code == 401
+
+    @pytest.mark.parametrize("auth_fixture", AUTH_FIXTURES)
+    def test_upload_without_sha256_computes_it_for_the_key(
+        self, integration_client, request, auth_fixture
+    ):
+        """With no sha256 sent, stuf computes it; a sha256 in metadata is not used"""
+        headers = request.getfixturevalue(auth_fixture)
+        content = b"abc"
+        sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+        response = integration_client.post(
+            "/api/files/test",
+            files={"file": ("a.txt", io.BytesIO(content), "text/plain")},
+            data={"metadata": '{"sha256": "' + "0" * 64 + '"}'},
+            headers=headers,
+        )
+
+        assert response.status_code == 200
+        object_name = response.json()["object_name"]
+        collection, key_sha, owner, rest = object_name.split("/")
+        assert (collection, key_sha) == ("test", sha)
+        assert rest.endswith("-a.txt")
+        stored = integration_client.storage_repo_mock.store_file.call_args.args[1]
+        assert stored.sha256 == sha
+
+    def test_upload_with_matching_sha256_uses_it_in_the_key(
+        self, integration_client, authenticated_headers
+    ):
+        response = integration_client.post(
+            "/api/files/test",
+            files={"file": ("a.txt", io.BytesIO(b"abc"), "text/plain")},
+            data={"sha256": SHA.upper()},
+            headers=authenticated_headers,
+        )
+
+        assert response.status_code == 200
+        assert response.json()["object_name"].startswith(f"test/{SHA}/")
+        integration_client.storage_repo_mock.delete_file.assert_not_called()
+
+    def test_upload_with_mismatched_sha256_is_refused_and_stores_nothing(
+        self, integration_client, authenticated_headers
+    ):
+        response = integration_client.post(
+            "/api/files/test",
+            files={"file": ("a.txt", io.BytesIO(b"not abc"), "text/plain")},
+            data={"sha256": SHA},
+            headers=authenticated_headers,
+        )
+
+        assert response.status_code == 422
+        repo = integration_client.storage_repo_mock
+        repo.store_file.assert_not_called()
+        repo.delete_file.assert_not_called()
+
+    @pytest.mark.parametrize("bad", ["abc", "../x", "g" * 64])
+    def test_upload_with_malformed_sha256_is_refused_before_storing(
+        self, integration_client, authenticated_headers, bad
+    ):
+        response = integration_client.post(
+            "/api/files/test",
+            files={"file": ("a.txt", io.BytesIO(b"abc"), "text/plain")},
+            data={"sha256": bad},
+            headers=authenticated_headers,
+        )
+
+        assert response.status_code == 422
+        integration_client.storage_repo_mock.store_file.assert_not_called()
+
+    @pytest.mark.parametrize("auth_fixture", AUTH_FIXTURES)
+    def test_find_file_by_hash_match(self, integration_client, request, auth_fixture):
+        from domain.models import File
+
+        headers = request.getfixturevalue(auth_fixture)
+        integration_client.storage_repo_mock.list_files_by_hash.return_value = [
+            File(
+                object_name=f"test/{SHA}/alice/20250101-120000-a.txt",
+                collection="test",
+                sha256=SHA,
+                owner="alice",
+                original_filename="a.txt",
+                upload_time="20250101-120000",
+                content_type="application/octet-stream",
+                size=3,
+            )
+        ]
+
+        response = integration_client.get(
+            f"/api/files/test?sha256={SHA.upper()}", headers=headers
+        )
+
+        assert response.status_code == 200
+        files = response.json()["files"]
+        assert [f["object_name"] for f in files] == [
+            f"test/{SHA}/alice/20250101-120000-a.txt"
+        ]
+        assert files[0]["sha256"] == SHA
+        integration_client.storage_repo_mock.list_files_by_hash.assert_called_once_with(
+            "test", SHA
+        )
+        integration_client.storage_repo_mock.list_files_in_collection.assert_not_called()
+
+    @pytest.mark.parametrize("auth_fixture", AUTH_FIXTURES)
+    def test_find_file_by_hash_no_match(
+        self, integration_client, request, auth_fixture
+    ):
+        headers = request.getfixturevalue(auth_fixture)
+        integration_client.storage_repo_mock.list_files_by_hash.return_value = []
+
+        response = integration_client.get(
+            f"/api/files/test?sha256={SHA}", headers=headers
+        )
+
+        assert response.status_code == 200
+        assert response.json()["files"] == []
+
+    @pytest.mark.parametrize("auth_fixture", LIMITED_AUTH_FIXTURES)
+    def test_find_file_by_hash_without_read_access(
+        self, integration_client, request, auth_fixture
+    ):
+        headers = request.getfixturevalue(auth_fixture)
+
+        response = integration_client.get(
+            f"/api/files/test?sha256={SHA}", headers=headers
+        )
+
+        assert response.status_code == 403
+        integration_client.storage_repo_mock.list_files_by_hash.assert_not_called()
+
+    def test_find_file_by_hash_without_auth(self, integration_client):
+        response = integration_client.get(f"/api/files/test?sha256={SHA}")
+
+        assert response.status_code == 401
+
+    @pytest.mark.parametrize(
+        "bad", ["", "abc", "../other", SHA + "/", "g" * 64, SHA[:-1]]
+    )
+    def test_find_file_by_hash_rejects_a_malformed_hash(
+        self, integration_client, authenticated_headers, bad
+    ):
+        """A hash that is not 64 hex digits must not widen the prefix listed"""
+        response = integration_client.get(
+            "/api/files/test", params={"sha256": bad}, headers=authenticated_headers
+        )
+
+        assert response.status_code == 422
+        integration_client.storage_repo_mock.list_files_by_hash.assert_not_called()
+        integration_client.storage_repo_mock.list_files_in_collection.assert_not_called()
+
+    @pytest.mark.parametrize("auth_fixture", AUTH_FIXTURES)
+    def test_hash_keyed_object_name_works_for_download_metadata_and_delete(
+        self, integration_client, request, auth_fixture
+    ):
+        headers = request.getfixturevalue(auth_fixture)
+        repo = integration_client.storage_repo_mock
+        name = f"test/{SHA}/alice/20250101-120000-a.txt"
+        relative = name.removeprefix("test/")
+
+        # Both the full key and the key within the collection resolve to it
+        for path in (name, relative):
+            assert (
+                integration_client.get(
+                    f"/api/files/test/{path}", headers=headers
+                ).status_code
+                == 200
+            )
+            assert (
+                integration_client.delete(
+                    f"/api/files/test/{path}", headers=headers
+                ).status_code
+                == 200
+            )
+        assert [c.args for c in repo.retrieve_file.call_args_list] == [(name,), (name,)]
+        assert [c.args for c in repo.delete_file.call_args_list] == [(name,), (name,)]
+
+        repo.get_file_info.return_value = repo.retrieve_file.return_value[1]
+        response = integration_client.get(
+            f"/api/files/test/{relative}/metadata", headers=headers
+        )
+        assert response.status_code == 200
+        repo.get_file_info.assert_called_once_with(name)
+
+    @pytest.mark.parametrize("auth_fixture", LIMITED_AUTH_FIXTURES)
+    def test_hash_keyed_object_name_still_needs_permissions(
+        self, integration_client, request, auth_fixture
+    ):
+        headers = request.getfixturevalue(auth_fixture)
+        path = f"/api/files/test/{SHA}/alice/20250101-120000-a.txt"
+
+        assert integration_client.get(path, headers=headers).status_code == 403
+        assert (
+            integration_client.get(path + "/metadata", headers=headers).status_code
+            == 403
+        )
+        assert integration_client.delete(path, headers=headers).status_code == 403
+        repo = integration_client.storage_repo_mock
+        repo.retrieve_file.assert_not_called()
+        repo.get_file_info.assert_not_called()
+        repo.delete_file.assert_not_called()
 
     @pytest.mark.parametrize("auth_fixture", AUTH_FIXTURES)
     def test_download_file_with_valid_auth(
@@ -225,9 +425,7 @@ class TestFilesAPIIntegration:
         assert response.status_code == 400
         assert "Invalid metadata JSON format" in response.json()["detail"]
 
-    @pytest.mark.parametrize(
-        "key", ["uploader", "Uploader", "x-amz-meta-uploader"]
-    )
+    @pytest.mark.parametrize("key", ["uploader", "Uploader", "x-amz-meta-uploader"])
     def test_reserved_metadata_field_rejected(
         self, integration_client, authenticated_headers, key
     ):

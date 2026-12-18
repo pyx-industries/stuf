@@ -114,9 +114,13 @@ class File(BaseModel):
     """
 
     object_name: str = Field(
-        ..., description="Full storage path including collection and timestamp"
+        ...,
+        description="Full storage path: collection, content hash, owner and timestamp",
     )
     collection: str = Field(..., description="Collection this file belongs to")
+    sha256: Optional[str] = Field(
+        None, description="SHA-256 of the content, as the storage path carries it"
+    )
     owner: str = Field(..., description="Username of the file owner")
     original_filename: str = Field(..., description="Original filename from upload")
     upload_time: str = Field(..., description="ISO timestamp when file was uploaded")
@@ -135,6 +139,7 @@ class File(BaseModel):
         return {
             "object_name": self.object_name,
             "collection": self.collection,
+            "sha256": self.sha256,
             "owner": self.owner,
             "original_filename": self.original_filename,
             "upload_time": self.upload_time,

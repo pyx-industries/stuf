@@ -7,7 +7,9 @@ from domain import (
     FileMetadataService,
     FilePathService,
     FileUpload,
+    ContentHashMismatchError,
     FileUploadError,
+    InvalidContentHashError,
     InsufficientPermissionsError,
     InvalidMetadataError,
 )
@@ -32,11 +34,28 @@ class UploadFileUseCase:
         if not metadata_dict and request.metadata != "{}":
             raise InvalidMetadataError("Invalid metadata JSON format")
 
+        # Read file content. The client's hash, when it sends one, goes in the
+        # storage path, so it is checked against the content (in memory) before
+        # anything is stored.
+        file_content = await file.read()
+        claimed_sha256 = None
+        if request.sha256 is not None:
+            claimed_sha256 = request.sha256.lower()
+            if not FilePathService.SHA256_PATTERN.fullmatch(claimed_sha256):
+                raise InvalidContentHashError("sha256 must be 64 hexadecimal digits")
+        computed_sha256 = FilePathService.compute_sha256(file_content)
+        if claimed_sha256 is not None and claimed_sha256 != computed_sha256:
+            raise ContentHashMismatchError(
+                "The content's SHA-256 does not match the sha256 sent"
+            )
+        sha256 = computed_sha256
+
         # Generate timestamp and storage path using domain services
         timestamp = datetime.now()
         timestamp_str = timestamp.strftime(FilePathService.TIMESTAMP_FORMAT)
         storage_path = FilePathService.generate_storage_path(
             request.collection,
+            sha256,
             user.get_identifier(),
             file.filename or "unknown",
             timestamp,
@@ -55,15 +74,13 @@ class UploadFileUseCase:
         domain_file = File(
             object_name=storage_path,
             collection=request.collection,
+            sha256=sha256,
             owner=user.get_identifier(),
             original_filename=file.filename or "unknown",
             upload_time=timestamp_str,
             content_type=file.content_type or "application/octet-stream",
             metadata=upload_metadata,
         )
-
-        # Read file content
-        file_content = await file.read()
 
         try:
             # Set file size from actual content

@@ -14,6 +14,11 @@ class UploadFileRequest(BaseModel):
 
     collection: str = Field(..., description="Collection to upload the file to")
     metadata: str = Field(default="{}", description="JSON metadata for the file")
+    sha256: Optional[str] = Field(
+        None,
+        description="SHA-256 of the content, as the client computed it; "
+        "stuf computes it itself when absent",
+    )
 
 
 class UploadFileResponse(BaseResponse):
@@ -30,6 +35,9 @@ class ListFilesRequest(BaseModel):
     """Request model for listing files in a collection"""
 
     collection: str = Field(..., description="Collection to list files from")
+    sha256: Optional[str] = Field(
+        None, description="Only the files whose content has this SHA-256"
+    )
 
 
 class ListFilesResponse(BaseResponse):
