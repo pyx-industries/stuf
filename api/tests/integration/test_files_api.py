@@ -153,7 +153,7 @@ class TestFilesAPIIntegration:
         assert response.json()["object_name"].startswith(f"test/{SHA}/")
         integration_client.storage_repo_mock.delete_file.assert_not_called()
 
-    def test_upload_with_mismatched_sha256_is_refused_and_removed(
+    def test_upload_with_mismatched_sha256_is_refused_and_stores_nothing(
         self, integration_client, authenticated_headers
     ):
         response = integration_client.post(
@@ -165,23 +165,8 @@ class TestFilesAPIIntegration:
 
         assert response.status_code == 422
         repo = integration_client.storage_repo_mock
-        stored = repo.store_file.call_args.args[1].object_name
-        assert stored.startswith(f"test/{SHA}/")
-        repo.delete_file.assert_called_once_with(stored)
-
-    def test_upload_with_mismatched_sha256_and_failed_delete_is_an_error(
-        self, integration_client, authenticated_headers
-    ):
-        integration_client.storage_repo_mock.delete_file.side_effect = Exception("x")
-
-        response = integration_client.post(
-            "/api/files/test",
-            files={"file": ("a.txt", io.BytesIO(b"not abc"), "text/plain")},
-            data={"sha256": SHA},
-            headers=authenticated_headers,
-        )
-
-        assert response.status_code == 500
+        repo.store_file.assert_not_called()
+        repo.delete_file.assert_not_called()
 
     @pytest.mark.parametrize("bad", ["abc", "../x", "g" * 64])
     def test_upload_with_malformed_sha256_is_refused_before_storing(

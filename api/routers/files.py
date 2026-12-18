@@ -63,8 +63,8 @@ async def upload_file(
     - **metadata**: JSON string with additional metadata
     - **sha256**: SHA-256 of the file's content (hex). It becomes part of the
       object name, so files can be found by content (`GET /{collection}?sha256=`).
-      stuf checks the stored content against it and refuses (422) and deletes
-      the upload on a mismatch. If absent, stuf computes it.
+      stuf checks the content against it before storing anything, and refuses
+      (422) on a mismatch. If absent, stuf computes it.
     """
     try:
         # Use dependency injection
