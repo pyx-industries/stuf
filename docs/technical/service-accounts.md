@@ -129,8 +129,19 @@ curl -X POST "http://localhost:8000/api/files/docs" \
   -F "file=@document.pdf" \
   -F "metadata={\"description\":\"Automated backup\"}"
 
+# Upload with the content's SHA-256: it becomes part of the object name, and
+# stuf refuses (and deletes) the upload if the content does not match it
+curl -X POST "http://localhost:8000/api/files/docs" \
+  -H "Authorization: Bearer YOUR_ACCESS_TOKEN" \
+  -F "file=@document.pdf" \
+  -F "sha256=$(sha256sum document.pdf | cut -d' ' -f1)"
+
 # List files
 curl "http://localhost:8000/api/files/docs" \
+  -H "Authorization: Bearer YOUR_ACCESS_TOKEN"
+
+# List only the files with given content (an empty list means there are none)
+curl "http://localhost:8000/api/files/docs?sha256=SHA256_HEX" \
   -H "Authorization: Bearer YOUR_ACCESS_TOKEN"
 
 # Read back one file's stored metadata, system fields (such as uploader)

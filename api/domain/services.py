@@ -2,7 +2,9 @@
 
 from typing import Dict, Any
 from datetime import datetime
+import hashlib
 import json
+import re
 
 from .exceptions import ReservedMetadataError
 
@@ -13,24 +15,47 @@ class FilePathService:
     PATH_SEPARATOR = "/"
     TIMESTAMP_FORMAT = "%Y%m%d-%H%M%S"
 
+    SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
+
+    @staticmethod
+    def compute_sha256(content: bytes) -> str:
+        """The lower-case hex SHA-256 of a file's content"""
+        return hashlib.sha256(content).hexdigest()
+
     @classmethod
     def generate_storage_path(
-        cls, collection: str, username: str, filename: str, timestamp: datetime = None
+        cls,
+        collection: str,
+        sha256: str,
+        username: str,
+        filename: str,
+        timestamp: datetime = None,
     ) -> str:
         """
         Generate storage path according to business rules:
-        Format: {collection}/{username}/{timestamp}-{filename}
+        Format: {collection}/{sha256}/{username}/{timestamp}-{filename}
+
+        The content hash is a leading segment so that the files with given
+        content are everything under one prefix (see get_hash_prefix).
         """
         if timestamp is None:
             timestamp = datetime.now()
 
+        sep = cls.PATH_SEPARATOR
         timestamp_str = timestamp.strftime(cls.TIMESTAMP_FORMAT)
-        return f"{collection}{cls.PATH_SEPARATOR}{username}{cls.PATH_SEPARATOR}{timestamp_str}-{filename}"
+        return (
+            f"{collection}{sep}{sha256}{sep}{username}{sep}{timestamp_str}-{filename}"
+        )
 
     @classmethod
     def get_collection_prefix(cls, collection: str) -> str:
         """Get the collection prefix for storage operations"""
         return f"{collection}{cls.PATH_SEPARATOR}"
+
+    @classmethod
+    def get_hash_prefix(cls, collection: str, sha256: str) -> str:
+        """The prefix under which every file in a collection with this content is stored"""
+        return f"{collection}{cls.PATH_SEPARATOR}{sha256}{cls.PATH_SEPARATOR}"
 
 
 class FileMetadataService:
@@ -95,14 +120,16 @@ class FileParsingService:
     def parse_storage_path(cls, object_name: str) -> Dict[str, str]:
         """
         Parse storage path to extract components
-        Expected format: {collection}/{username}/{timestamp}-{original_filename}
+        Expected format:
+        {collection}/{sha256}/{username}/{timestamp}-{original_filename}
         """
         parts = object_name.split(FilePathService.PATH_SEPARATOR)
 
-        if len(parts) >= 3:
+        if len(parts) >= 4 and FilePathService.SHA256_PATTERN.fullmatch(parts[1]):
             collection = parts[0]
-            owner = parts[1]
-            timestamp_and_filename = parts[2]
+            sha256 = parts[1]
+            owner = parts[2]
+            timestamp_and_filename = parts[3]
 
             # The timestamp itself contains a "-", so split after its full length
             ts_len = len(
@@ -120,12 +147,14 @@ class FileParsingService:
         else:
             # Fallback for unexpected format
             collection = parts[0] if parts else "unknown"
+            sha256 = None
             owner = "unknown"
             timestamp_part = "unknown"
             filename_part = object_name.split(FilePathService.PATH_SEPARATOR)[-1]
 
         return {
             "collection": collection,
+            "sha256": sha256,
             "owner": owner,
             "timestamp": timestamp_part,
             "original_filename": filename_part,

@@ -24,6 +24,10 @@ class ListFilesUseCase:
 
         try:
             # Use repository protocol to get domain objects directly
+            if request.sha256 is not None:
+                return self.storage.list_files_by_hash(
+                    request.collection, request.sha256
+                )
             domain_files = self.storage.list_files_in_collection(request.collection)
             return domain_files
 

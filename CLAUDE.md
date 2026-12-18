@@ -108,7 +108,7 @@ All services configured via environment variables with development defaults:
 
 ### File Organization
 - Files organized by collections with attribute-based access
-- Storage paths include username for organization: `{collection}/{username}/{filename}`
+- Storage paths are `{collection}/{sha256}/{username}/{timestamp}-{filename}`. The `sha256` is the content hash the client sends with the upload (stuf computes it when absent) and checks against the stored content, deleting the upload on a mismatch; a collection's files with given content are one prefix listing, `GET /api/files/{collection}?sha256=…`. Two uploads of the same content stay separate files.
 - Admin users have global access across all collections
 
 ### Collection-Based Multi-Tenancy

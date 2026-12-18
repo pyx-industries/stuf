@@ -96,6 +96,22 @@ class StorageRepository(Protocol):
         """
         ...
 
+    def list_files_by_hash(self, collection: str, sha256: str) -> List["File"]:
+        """
+        List the files in a collection whose content has this SHA-256.
+
+        Args:
+            collection: Collection name to look in
+            sha256: Lower-case hex SHA-256 of the content
+
+        Returns:
+            List of File domain objects, empty if there are none
+
+        Raises:
+            StorageError: If listing operation fails
+        """
+        ...
+
     def delete_file(self, object_name: str) -> bool:
         """
         Delete a file from storage.

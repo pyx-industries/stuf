@@ -25,6 +25,18 @@ class ReservedMetadataError(InvalidMetadataError):
     pass
 
 
+class InvalidContentHashError(InvalidMetadataError):
+    """Raised when an upload's claimed sha256 is not 64 hex digits"""
+
+    pass
+
+
+class ContentHashMismatchError(DomainError):
+    """Raised when an upload's content does not have the sha256 the client sent"""
+
+    pass
+
+
 class FileUploadError(DomainError):
     """Raised when file upload operation fails"""
 

@@ -3,7 +3,11 @@ from io import BytesIO
 import logging
 
 from domain.models import File
-from domain.services import FileParsingService, FileMetadataService
+from domain.services import (
+    FileMetadataService,
+    FileParsingService,
+    FilePathService,
+)
 from domain.repositories import StorageError, StorageFileNotFoundError
 from .s3 import S3Client, is_not_found
 
@@ -29,6 +33,7 @@ class S3StorageRepository:
         return File(
             object_name=object_name,
             collection=parsed_info["collection"],
+            sha256=parsed_info["sha256"],
             owner=parsed_info["owner"],
             original_filename=parsed_info["original_filename"],
             upload_time=parsed_info["timestamp"],
@@ -86,8 +91,15 @@ class S3StorageRepository:
 
     def list_files_in_collection(self, collection: str) -> List[File]:
         """List all files in a collection using S3 prefix listing"""
+        return self._list_prefix(FilePathService.get_collection_prefix(collection))
+
+    def list_files_by_hash(self, collection: str, sha256: str) -> List[File]:
+        """List the files in a collection with this content, in one prefix listing"""
+        return self._list_prefix(FilePathService.get_hash_prefix(collection, sha256))
+
+    def _list_prefix(self, prefix: str) -> List[File]:
+        """List the files under a key prefix, from the listing alone"""
         try:
-            prefix = f"{collection}/"
             storage_objects = self._client.list_objects(prefix=prefix)
 
             files = []
@@ -101,6 +113,7 @@ class S3StorageRepository:
                     domain_file = File(
                         object_name=object_name,
                         collection=parsed_info["collection"],
+                        sha256=parsed_info["sha256"],
                         owner=parsed_info["owner"],
                         original_filename=parsed_info["original_filename"],
                         upload_time=parsed_info["timestamp"],
@@ -129,7 +142,7 @@ class S3StorageRepository:
             return files
 
         except Exception as e:
-            logger.error(f"Failed to list files in collection {collection}: {e}")
+            logger.error(f"Failed to list files under {prefix}: {e}")
             raise StorageError(f"Failed to list files: {str(e)}")
 
     def delete_file(self, object_name: str) -> bool:
